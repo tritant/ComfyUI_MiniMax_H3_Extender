@@ -486,7 +486,7 @@ def _h3_cache_identity(data_path, manifest=None):
     }
 
 
-def relay_cache_is_current(data_path, manifest=None, *, source_check=True, expected_detail=None):
+def relay_cache_is_current(data_path, manifest=None, *, source_check=True, expected_detail=None, expected_face_source=None):
     """Check a Relay cache before publishing or embedding it into portable .ext.
 
     Old cache files without an H3 binding are intentionally excluded from new
@@ -503,6 +503,8 @@ def relay_cache_is_current(data_path, manifest=None, *, source_check=True, expec
                 or metadata["h3_state"] != _h3_cache_identity(data_path, manifest)
                 or not isinstance(metadata.get("source_sha256"), str)
                 or len(metadata["source_sha256"]) != 64):
+            return False
+        if expected_face_source is not None and bool(metadata.get("face_source", False)) != bool(expected_face_source):
             return False
         if expected_detail is not None:
             if abs(float(metadata.get("detail", -1)) - float(expected_detail)) > 1e-8:
@@ -615,7 +617,7 @@ def _write_relay_sidecar_atomic(path, metadata):
 
 
 def upscale_finished_video(source, data_path, ffmpeg, *, workflow=None, prompt=None, detail=0.5,
-                           h3_state=None, fps_override=None, audio_bitrate="192k"):
+                           h3_state=None, fps_override=None, audio_bitrate="192k", face_source=False):
     """Upscale once, then preserve a cache and a separate user-facing MP4."""
     from . import motion_context_disk as d
     source = Path(source).resolve()
@@ -625,6 +627,8 @@ def upscale_finished_video(source, data_path, ffmpeg, *, workflow=None, prompt=N
     models = {kind: _find_or_download(kind) for kind in _FILES}
     signature = _metadata_signature(source, models, detail, h3_state=h3_state, ffmpeg=ffmpeg,
                                     audio_bitrate=audio_bitrate)
+    if face_source:
+        signature["face_source"] = True
     cache = Path(data_path).with_suffix(".relayvsr_x2.mp4")
     sidecar = Path(data_path).with_suffix(".relayvsr_x2.json")
     reused = False
@@ -638,6 +642,7 @@ def upscale_finished_video(source, data_path, ffmpeg, *, workflow=None, prompt=N
             # The original output's SHA256, model files and Detail MUST match.
             stable_keys = tuple(key for key in signature if key != "h3_state")
             reused = (isinstance(cached_signature, dict)
+                      and bool(cached_signature.get("face_source", False)) == bool(face_source)
                       and all(cached_signature.get(key) == signature[key] for key in stable_keys))
         except (ValueError, OSError):
             reused = False
