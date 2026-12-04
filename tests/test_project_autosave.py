@@ -57,17 +57,23 @@ class Autosave(unittest.TestCase):
         load_functions('motion_context_disk.py', {'_maybe_auto_save_project'}, self.gate_ns)
         self.gate = self.gate_ns['_maybe_auto_save_project']
 
-    def capture(self, mode='ref2va', motion=True, run='full_batch', seed=42, manual=None):
+    def capture(self, mode='ref2va', motion=True, run='full_batch', seed=42, manual=None,
+                refine_enabled=False, refine_scale=1.5, refine_steps=4, refine_denoise=0.30):
         raw = json.dumps({'clips': [{'id': 'a', 'seed': seed, 'seed_mode': 'increment', 'validated': False}]})
         if manual is not None:
             raw = json.dumps({**json.loads(raw), 'project_manual_resolution': manual})
         @self.ns['_capture_full_batch_project']
         def execute(run_mode='full_batch', generation_mode='ref2va', motion_context=True, unique_id='7', clips_json=raw,
-                    refs_json='{"refs":[]}', resolution_mode='manual', megapixels=0.4, width=896, height=576, steps=4):
+                    refs_json='{"refs":[]}', resolution_mode='manual', megapixels=0.4, width=896, height=576, steps=4,
+                    refine_enabled=False, refine_scale=1.5, refine_steps=4, refine_denoise=0.30):
             return {'ui': {'h3_extender_state': [{'clips_json': clips_json, 'refs_json': '{"refs":[],"imported":true}',
                                                 'generation_mode': generation_mode, 'resolved_width': 896, 'resolved_height': 576}]},
                     'result': ({'run_mode': run_mode}, 1, 0, 'done')}
-        return execute(run_mode=run, generation_mode=mode, motion_context=motion)['result'][0]
+        return execute(
+            run_mode=run, generation_mode=mode, motion_context=motion,
+            refine_enabled=refine_enabled, refine_scale=refine_scale,
+            refine_steps=refine_steps, refine_denoise=refine_denoise,
+        )['result'][0]
 
     def test_three_modes_completed_archive_matches_output_and_real_seed(self):
         for index, (mode, motion) in enumerate([('ref2va', True), ('ref2va', False), ('fl2va', False)]):
@@ -124,6 +130,16 @@ class Autosave(unittest.TestCase):
                 self.assertIn('project_autosave_error', self.gate(cache, self.root/'y.mp4', '8', {'auto_save_project': True}, count, 241))
         self.assertEqual(self.calls, [])
 
+    def test_refine_settings_are_preserved_in_full_batch_snapshot(self):
+        cache = self.capture(
+            refine_enabled=True, refine_scale=1.75, refine_steps=6, refine_denoise=0.42,
+        )
+        settings = cache['project_snapshot']['project']['extender']['settings']
+        self.assertIs(settings['refine_enabled'], True)
+        self.assertEqual(settings['refine_scale'], 1.75)
+        self.assertEqual(settings['refine_steps'], 6)
+        self.assertEqual(settings['refine_denoise'], 0.42)
+
     def test_manual_fallback_is_separate_from_resolved_canvas(self):
         for mode, motion in [('ref2va', True), ('ref2va', False), ('fl2va', False)]:
             cache = self.capture(mode, motion, manual={'width': 1024, 'height': 640})
@@ -136,25 +152,21 @@ class Autosave(unittest.TestCase):
             self.assertEqual((payload['settings']['width'], payload['settings']['height']), (896, 576))
 
     def test_manual_fallback_is_accepted_or_rejected_as_one_canvas(self):
-        # The Manual fallback is a single canvas. A half-valid pair must never
-        # graft one manual axis onto the other axis of the auto canvas.
+        # Never graft one manual axis onto the other axis of the auto canvas.
         for manual in [{'width': 1024, 'height': 500}, {'width': 500, 'height': 640},
                        {'width': 1024}, {'height': 640}, {'width': 1024, 'height': None}]:
             payload = self.capture(manual=manual)['project_snapshot']['project']['extender']
             self.assertEqual(
                 (payload['settings']['width'], payload['settings']['height']),
-                (896, 576),
-                manual,
+                (896, 576), manual,
             )
             self.assertEqual(
                 (payload['resolution']['manual_width'], payload['resolution']['manual_height']),
-                (896, 576),
-                manual,
+                (896, 576), manual,
             )
             self.assertEqual(
                 (payload['resolution']['resolved_width'], payload['resolution']['resolved_height']),
-                (896, 576),
-                manual,
+                (896, 576), manual,
             )
 
     def test_queued_snapshots_do_not_share_mutable_settings(self):
@@ -173,16 +185,22 @@ class Autosave(unittest.TestCase):
         ns = {'CACHE_TYPE': 'CACHE'}
         exec(compile(ast.Module(body=[method], type_ignores=[]), 'schema', 'exec'), ns)
         required = ns['INPUT_TYPES'](None)['required']
-        self.assertEqual(list(required)[-1], 'auto_save_project')
+        self.assertEqual(list(required)[-6:-2], ['auto_save_project', 'save_individual_clips', 'relayvsr_x2', 'relayvsr_detail'])
+        self.assertIs(required['relayvsr_x2'][1]['default'], False)
         self.assertIs(required['auto_save_project'][1]['default'], False)
-        for filename, function in [('motion_context_disk.py', 'export'), ('fl2va_engine.py', 'export_fl2va_final')]:
-            module = ast.parse((ROOT/filename).read_text())
-            node = next(n for n in ast.walk(module) if isinstance(n, ast.FunctionDef) and n.name == function)
-            arg_names = [arg.arg for arg in node.args.args]
-            self.assertIn("auto_save_project" if function == "export" else "project_autosave_settings", arg_names)
-            text = ast.unparse(node)
-            self.assertLess(text.index('_embed_final_metadata_in_place(output_path'), text.index('_maybe_auto_save_project('))
-            self.assertLess(text.index('_maybe_auto_save_project('), text.index('**project_autosave_info'))
+        self.assertIs(required['save_individual_clips'][1]['default'], False)
+        disk = (ROOT / "motion_context_disk.py").read_text()
+        fl2va = (ROOT / "fl2va_engine.py").read_text()
+        self.assertNotIn("_maybe_auto_save_project(", fl2va)
+        module = ast.parse(disk)
+        node = next(n for n in ast.walk(module) if isinstance(n, ast.FunctionDef) and n.name == 'export')
+        calls = [n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        self.assertEqual(sum(n.func.id == '_finish_final_decode_and_autosave' for n in calls), 4)
+        # All three generation branches must bypass the FL2VA engine autosave,
+        # so the centralized wrapper is the only place that writes .ext files.
+        self.assertEqual(disk.count('project_autosave_settings=None,  # centralized after optional RelayVSR'), 2)
+        self.assertIn('info.update(_maybe_auto_save_project(', disk)
+        self.assertIn('result = _finish_with_optional_relay(', disk)
 
 if __name__ == '__main__':
     unittest.main()

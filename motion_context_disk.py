@@ -48,6 +48,8 @@ try:
 except Exception:  # static tests outside ComfyUI
     folder_paths = None
 
+from .face_refine_delivery import capture_final_decode
+
 from .motion_context_ram import (
     FPS,
     _audio_exact_frames,
@@ -61,7 +63,7 @@ from .motion_context_ram import (
     _streams_from_latent,
 )
 
-BUILD = "motion-context-disk-v3.1.2-RelayVSR"
+BUILD = "motion-context-disk-v3.2.0"
 PREVIEW_AUDIO_MODE = "pcm_single_aac_gain_chain_v3_entry_ramp"
 CACHE_VERSION = 12
 PREVIEW_ROTATION_SLOTS = 3
@@ -835,6 +837,14 @@ def _make_handle(
             total = 0
         if total > 0:
             handle["project_total_clips"] = total
+    # Preserve weak runtime context when a Disk Join extends an Extender
+    # handle. A standalone latent-only Disk Join cannot supply MODEL/CLIP.
+    if getattr(previous_cache, "_face_refine_refs", None) is not None:
+        runtime_handle = type(previous_cache)(handle)
+        runtime_handle._face_refine_refs = previous_cache._face_refine_refs
+        if getattr(previous_cache, "_face_refine_lease", None) is not None:
+            runtime_handle._face_refine_lease = previous_cache._face_refine_lease
+        handle = runtime_handle
     return handle
 
 
@@ -1774,10 +1784,23 @@ def _h264_encode_args(ffmpeg, crf, preset, *, force_cpu=False):
     ]
 
 
+def _resolve_final_output_directory(output_directory):
+    """Resolve Final Decode exports inside ComfyUI's configured output root."""
+    root = (Path(folder_paths.get_output_directory()) if folder_paths is not None
+            else Path.cwd() / "output").resolve()
+    value = str(output_directory or "").strip()
+    requested = Path(value).expanduser() if value else Path(".")
+    out_dir = (root / requested).resolve()
+    if not out_dir.is_relative_to(root):
+        raise ValueError("Disk Final Decode: output_directory must stay inside ComfyUI's output directory.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
 def _next_output_path(output_dir, prefix, extension):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = _safe_name(prefix)
+    stem = f"{_safe_name(prefix)}_{time.strftime('%Y%m%d_%H%M%S')}"
     first = output_dir / f"{stem}.{extension}"
     if not first.exists():
         return first
@@ -1789,16 +1812,16 @@ def _next_output_path(output_dir, prefix, extension):
 
 
 def _replace_output_from_preview(
-    preview_path, output_dir, filename_prefix, ffmpeg=None, color_timeline=None
+    preview_path, output_dir, filename_prefix, ffmpeg=None, color_timeline=None, *, copy_only=False
 ):
-    """Atomically update the clip-by-clip autosave from the current full preview.
+    """Atomically save a new timestamped output from the current full preview.
 
     The rolling browser preview stays neutral/non-destructive. User color
     adjustments are baked only into the persistent autosave copy.
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    destination = output_dir / f"{_safe_name(filename_prefix)}.mp4"
+    destination = _next_output_path(output_dir, filename_prefix, "mp4")
     tmp = output_dir / f".{destination.stem}.{uuid.uuid4().hex[:10]}.tmp.mp4"
     try:
         if ffmpeg is not None and _timeline_has_color(color_timeline):
@@ -1811,10 +1834,15 @@ def _replace_output_from_preview(
             # Prefer a same-volume hardlink so long clip-by-clip previews are not
             # recopied in full after every card. Cross-volume/unsupported filesystems
             # transparently fall back to the previous copy2 behaviour.
-            try:
-                os.link(Path(preview_path), tmp)
-            except OSError:
+            if copy_only:
+                # FaceRefine must be able to atomically replace this output
+                # even if a browser is still reading the neutral preview.
                 shutil.copy2(Path(preview_path), tmp)
+            else:
+                try:
+                    os.link(Path(preview_path), tmp)
+                except OSError:
+                    shutil.copy2(Path(preview_path), tmp)
         os.replace(tmp, destination)
     finally:
         try:
@@ -3182,6 +3210,8 @@ def _ensure_ref2va_final_segment_cache(
             adjustment,
         )
         os.replace(temp, path)
+        from .face_refine_delivery import capture_rgb
+        capture_rgb(path, video, fps, adjustment)
         manifest, _ = _tag_ref2va_final_segment_cache(
             manifest_path, manifest, idx, profile, adjustment
         )
@@ -5795,15 +5825,30 @@ if web is not None and PromptServer is not None and getattr(PromptServer, "insta
                 relay_detail = float(request.query.get("relay_detail", "50")) / 100.0
             except (TypeError, ValueError):
                 relay_detail = 0.5
+            face_enabled = _request_bool(request.query.get("face_refine_enabled"), False)
+            face = None
+            neutral_item = item
+            if face_enabled:
+                from .face_refine_final import current_face_cache, relay_matches_face, publish_face_preview
+                face = current_face_cache(data_path, manifest)
+                if face is not None:
+                    try:
+                        item = publish_face_preview(final_id, face[0], restored["fps"])
+                        color_timeline = []
+                    except Exception as exc:
+                        _LOG.warning("FaceRefine: restored preview unavailable: %s", exc)
+                        face = None
             relay_item = (
                 _restore_relay_preview_item(
-                    final_id, restored["fps"], data_path, manifest, expected_detail=relay_detail
+                    final_id, restored["fps"], data_path, manifest, expected_detail=relay_detail, face_source=face is not None
                 )
-                if relay_enabled else None
+                if relay_enabled and (not face_enabled or (face is not None and relay_matches_face(data_path, face))) else None
             )
             return web.json_response({
                 "found": True,
                 "video": item,
+                "neutral_video": neutral_item,
+                "face_refine_ready": face is not None,
                 "relay_video": relay_item,
                 "clip_count": restored["clip_count"],
                 "frame_count": restored["frame_count"],
@@ -5845,7 +5890,7 @@ def _maybe_auto_save_project(cache, output_path, final_id, settings, clip_count,
 _RELAY_PREVIEW_LAST_USED = {}
 
 
-def _relay_preview_temp_path(final_id, source):
+def _relay_preview_temp_path(final_id, source, *, copy_only=False):
     """Browser preview independent of the 3 original preview rotation slots."""
     root = _preview_temp_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -5859,10 +5904,13 @@ def _relay_preview_temp_path(final_id, source):
     for path in newest:
         staged = path.with_name(path.stem + f"_{uuid.uuid4().hex}.tmp.mp4")
         try:
-            try:
-                os.link(source, staged)
-            except OSError:
+            if copy_only:
                 shutil.copy2(source, staged)
+            else:
+                try:
+                    os.link(source, staged)
+                except OSError:
+                    shutil.copy2(source, staged)
             os.replace(staged, path)
             published[str(path)] = time.time_ns()
             return path
@@ -5873,7 +5921,7 @@ def _relay_preview_temp_path(final_id, source):
     raise RuntimeError("RelayVSR: all three preview slots are locked by the browser.")
 
 
-def _restore_relay_preview_item(final_id, fps, data_path, manifest=None, expected_detail=None):
+def _restore_relay_preview_item(final_id, fps, data_path, manifest=None, expected_detail=None, face_source=False):
     """Restore RelayVSR from persistent project cache, not disposable ComfyUI temp.
 
     No inference, model load, decode, or modification of the persistent output.
@@ -5889,7 +5937,7 @@ def _restore_relay_preview_item(final_id, fps, data_path, manifest=None, expecte
         # A stored source SHA by itself is not sufficient: it may refer to an
         # earlier H3 export. Require the exact current H3 cache identity.
         if not relay_cache_is_current(
-            data_path, manifest, source_check=False, expected_detail=expected_detail
+            data_path, manifest, source_check=False, expected_detail=expected_detail, expected_face_source=face_source
         ):
             _LOG.info("RelayVSR restore skipped: H3 source cache does not match upscale")
             return None
@@ -5933,7 +5981,7 @@ def _clear_relay_cache_after_disabled_decode(data_path, final_id):
 def _finish_with_optional_relay(result, *, enabled, data_path, unique_id,
                                 fps, workflow, prompt, detail_percent=50,
                                 final_path=None, relay_requested=False,
-                                audio_bitrate="192k"):
+                                audio_bitrate="192k", relay_cache_path=None, face_source=False):
     if not enabled:
         # An unfinished Clip-by-Clip run with Relay ON must NOT purge an
         # existing upscale. Only an explicit OFF + successful Final Decode
@@ -5950,10 +5998,10 @@ def _finish_with_optional_relay(result, *, enabled, data_path, unique_id,
     # RelayVSR starts only AFTER the native Final Decode has finalized its
     # video/audio, all seam fixes, and metadata on disk.
     upscaled, was_cached = upscale_finished_video(
-        source, data_path, _find_ffmpeg(), workflow=workflow, prompt=prompt,
+        source, relay_cache_path if relay_cache_path is not None else data_path, _find_ffmpeg(), workflow=workflow, prompt=prompt,
         detail=float(detail_percent) / 100.0,
         h3_state=_h3_cache_identity(data_path),
-        fps_override=float(fps), audio_bitrate=audio_bitrate,
+        fps_override=float(fps), audio_bitrate=audio_bitrate, face_source=face_source,
     )
     preview = _relay_preview_temp_path(unique_id, upscaled)
     result["ui"]["h3_relay_video"] = [_comfy_media_item(preview, fps, "temp")]
@@ -5970,9 +6018,9 @@ def _finish_final_decode_and_autosave(
     result, *, cache, original_path=None, data_path, unique_id, fps, workflow,
     prompt, relay_enabled, relay_requested, relay_detail=50,
     autosave_settings=None, clip_count=0, frame_count=0,
-    audio_bitrate="192k",
+    audio_bitrate="192k", face_options=None,
 ):
-    """One postprocessing order for ALL H3 modes: H3 -> Relay -> Auto Save.
+    """One postprocessing order for ALL H3 modes: H3 -> FaceRefine -> Relay -> Auto Save.
 
     An optional Relay failure must not discard the completed native H3 video or
     suppress its portable project backup. Do not preserve any old Relay preview
@@ -5985,13 +6033,112 @@ def _finish_final_decode_and_autosave(
         raise RuntimeError("H3 Final Decode: finished original video path is missing")
     relay_failed = False
     interrupted_exception = None
+    face_requested = bool((face_options or {}).get("requested"))
+    face_done = False
+    face_failed = False
+    # Always invalidate a previous baked result when a new native final is
+    # published (including partial previews). Keep the generation cache intact.
+    from pathlib import Path
+    if face_requested or Path(data_path).with_suffix(".face_final.json").exists():
+        from .face_refine_final import clear_face_cache
+        try:
+            clear_face_cache(data_path)
+        except OSError as exc:
+            _LOG.warning("FaceRefine: previous preview cache cleanup failed: %s", exc)
+    if (face_options or {}).get("enabled"):
+        delivery = face_options.get("delivery")
+        profile = face_options.get("export_profile")
+        delivery_kwargs = {}
+        try:
+            from .face_refine_final import replace_final_with_faces
+            model, clip = getattr(cache, "face_refine_runtime", (None, None))
+            profile = (face_options or {}).get("export_profile")
+            if profile is not None:
+                profile = dict(profile)
+                if str((info or {}).get("mode", "")).endswith("clip_by_clip"):
+                    # Clip-by-Clip's normal saved preview is H.264 CRF17/fast.
+                    profile.update(codec="H.264", crf=17, preset="fast")
+                else:
+                    manifest = _load_manifest_from_paths(data_path, Path(data_path).with_suffix(".json")) or {}
+                    profile.update(manifest.get("full_batch_export_profile") or {})
+            delivery = face_options.get("delivery")
+            delivery_kwargs = {}
+            if delivery is not None:
+                delivery_kwargs = {"delivery": delivery, "source_profile": face_options.get("export_profile"),
+                                   "expected_frames": frame_count,
+                                   "sync_mode": "incremental" if str((info or {}).get("mode", "")).endswith("clip_by_clip") else "full"}
+            face_video, item = replace_final_with_faces(
+                original_path, data_path, unique_id, fps, model, clip,
+                face_options.get("vae"), face_options.get("settings"), workflow, prompt,
+                export_profile=profile, **delivery_kwargs)
+            if delivery is not None:
+                delivered = delivery.get("result", {})
+                result["result"] = (result["result"][0], delivered.get("video_editor_batch"))
+                if info is not None:
+                    info.update(delivered)
+            result["result"] = (face_video, *tuple(result["result"])[1:])
+            # h3_video is the actual final preview. Keep the neutral preview
+            # reference for the non-destructive color editor only.
+            ui = result.setdefault("ui", {})
+            face_done = True
+            if delivery is not None and delivery.get("post_commit_interrupt") is not None:
+                interrupted_exception = delivery.pop("post_commit_interrupt")
+                relay_enabled = False
+                relay_failed = True  # Never package a stale upscale.
+            if item is not None:
+                ui["h3_neutral_video"] = ui.get("h3_video", [])
+                ui["h3_video"] = [item]
+            if info is not None:
+                info.update({"face_refine_ready": item is not None, "final_output_path": str(original_path),
+                             "color_preview_baked": item is not None})
+                if item is None:
+                    info["face_refine_warning"] = "Corrected export saved; corrected preview unavailable."
+        except BaseException as exc:
+            is_interrupt = any(cls.__name__ == "InterruptProcessingException" for cls in type(exc).__mro__)
+            if not isinstance(exc, Exception) and not is_interrupt:
+                raise
+            face_failed = True
+            if is_interrupt:
+                interrupted_exception = exc
+            _LOG.error("FaceRefine failed/interrupted; preserving H3 original and Auto Save: %s", exc)
+            if info is not None:
+                info.update({"face_refine_ready": False, "face_refine_error": str(exc)})
+            # Native delivery was deferred until FaceRefine finished. Restore
+            # it on failure from already decoded caches, never via sampling/VAE.
+            if delivery is not None and (delivery.get("save") or delivery.get("editor")) and not delivery.get("committed"):
+                try:
+                    from .face_refine_delivery import export_original_clips
+                    source_profile = face_options.get("export_profile")
+                    sync_mode = delivery_kwargs.get("sync_mode", "full")
+                    if sync_mode == "full":
+                        source_profile = profile
+                    delivered = export_original_clips(original_path,data_path,fps,profile,source_profile,
+                        delivery,workflow,prompt,sync_mode,audio_bitrate,allow_decode=not is_interrupt)
+                    result["result"] = (result["result"][0], delivered.get("video_editor_batch"))
+                    if info is not None:
+                        info.update(delivered)
+                except Exception as export_exc:
+                    _LOG.warning("FaceRefine: original clip delivery unavailable: %s",export_exc)
+                    if info is not None:
+                        info["individual_clips_error"] = str(export_exc)
+        finally:
+            if delivery is not None and delivery.get("debug_preview"):
+                result.setdefault("ui", {})["h3_face_debug_video"] = [delivery["debug_preview"]]
+            # Release before RelayVSR and Auto Save, not only after the node exits.
+            release = getattr(cache, "release_face_refine_runtime", None)
+            if release is not None:
+                release(unique_id)
+            model = clip = None
     try:
-        result = _finish_with_optional_relay(
-            result, enabled=relay_enabled, data_path=data_path, unique_id=unique_id,
-            fps=fps, workflow=workflow, prompt=prompt, detail_percent=relay_detail,
-            final_path=original_path, relay_requested=relay_requested,
-            audio_bitrate=audio_bitrate,
-        )
+        if face_failed:
+            relay_enabled = False
+        if not face_failed and interrupted_exception is None:
+            result = _finish_with_optional_relay(
+                result, enabled=relay_enabled, data_path=data_path, unique_id=unique_id,
+                fps=fps, workflow=workflow, prompt=prompt, detail_percent=relay_detail,
+                final_path=original_path, relay_requested=relay_requested,
+                audio_bitrate=audio_bitrate, face_source=face_done,
+            )
     except BaseException as exc:
         is_interrupt = any(cls.__name__ == "InterruptProcessingException"
                            for cls in type(exc).__mro__)
@@ -6007,7 +6154,7 @@ def _finish_final_decode_and_autosave(
         # Relay processing cannot replace the H3 VIDEO output before success.
     if info is not None:
         effective_settings = dict(autosave_settings) if autosave_settings else autosave_settings
-        if relay_failed and effective_settings is not None:
+        if (relay_failed or (face_requested and not face_done)) and effective_settings is not None:
             # Save H3 even on an interrupted upscale; never package an old Relay.
             effective_settings["relayvsr_cache_allowed"] = False
         info.update(_maybe_auto_save_project(
@@ -6016,6 +6163,7 @@ def _finish_final_decode_and_autosave(
     if interrupted_exception is not None:
         raise interrupted_exception
     return result
+
 
 
 class MiniMaxH3MotionContextDiskFinalDecode:
@@ -6041,10 +6189,12 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 "audio_bitrate": (["128k", "192k", "256k", "320k"], {"default": "192k"}),
                 "autoplay": ("BOOLEAN", {"default": True, "tooltip": "Auto-play the video preview when generating finishes or the node is loaded."}),
                 "auto_save_project": ("BOOLEAN", {"default": False, "tooltip": "Save a portable .ext project beside each completed Full Batch video. All three modes supported. Ignored in Clip-by-Clip and for interrupted batches. Large projects add disk space and saving time."}),
-                "save_individual_clips": ("BOOLEAN", {"default": False, "tooltip": "Full Batch only. Export each final user-visible clip beside the assembled video, with final video treatment and audio. Disabled leaves the existing export path unchanged."}),
+                "save_individual_clips": ("BOOLEAN", {"default": False, "tooltip": "Full Batch (also completed Clip-by-Clip with FaceRefine ON). Export each final user-visible clip beside the assembled video, with final video treatment and audio. Disabled leaves the existing export path unchanged."}),
                 # Appended after all existing widgets; old positional values stay valid.
                 "relayvsr_x2": ("BOOLEAN", {"default": False, "tooltip": "Optional RelayVSR x2 on the COMPLETE finished video only. Automatically downloads official weights once when missing. Keeps the H3 original."}),
                 "relayvsr_detail": ("INT", {"default": 50, "min": 0, "max": 100, "step": 1, "tooltip": "RelayVSR x2 detail strength in percent (0 = bicubic-like, 100 = full generated detail). Default 50%. Affects only the RelayVSR output, never H3 clips."}),
+                "face_refine_enabled": ("BOOLEAN", {"default": False, "tooltip": "Restore faces after the complete final video, before RelayVSR."}),
+                "face_refine_settings": ("STRING", {"default": '{"max_faces":10,"min_face_height":12,"max_face_height":180,"confidence":0.2,"crop_factor":2.2,"window_seconds":4.0,"detect_cuts":true,"denoise":0.25,"steps":2,"sampler_name":"euler","scheduler":"simple","seed":42,"blend":1.0,"colour_match":1.0,"debug_face_boxes":false}', "multiline": False}),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -6059,6 +6209,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
     CATEGORY = "MiniMax H3"
     OUTPUT_NODE = True
 
+    @capture_final_decode
     def export(
         self,
         cache,
@@ -6079,6 +6230,8 @@ class MiniMaxH3MotionContextDiskFinalDecode:
         save_individual_clips=False,
         relayvsr_x2=False,
         relayvsr_detail=50,
+        face_refine_enabled=False,
+        face_refine_settings="{}",
     ):
         data_path, manifest_path, manifest = _load_manifest(cache)
         # FPS is cache metadata, never a user choice. The compatibility widget
@@ -6101,6 +6254,8 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 "save_individual_clips": bool(save_individual_clips),
                 "relayvsr_x2": bool(relayvsr_x2),
                 "relayvsr_detail": int(relayvsr_detail),
+                "face_refine_enabled": bool(face_refine_enabled),
+                "face_refine_settings": face_refine_settings,
             }
         segments = [dict(x) for x in manifest.get("segments", [])]
         if not segments:
@@ -6113,11 +6268,16 @@ class MiniMaxH3MotionContextDiskFinalDecode:
             segments = segments[:snapshot_count]
         # Relay works on the FINISHED video only. Clip-by-Clip previews before
         # the last clip and interrupted batches keep their original output.
-        relay_final_ready = bool(
-            relayvsr_x2 and not interrupted and
-            (str(cache.get("run_mode", "full_batch")) != "clip_by_clip"
+        final_ready = bool(
+            not interrupted and
+            (not isinstance(cache, dict) or str(cache.get("run_mode", "full_batch")) != "clip_by_clip"
              or (project_total_clips > 0 and len(segments) >= project_total_clips))
         )
+        relay_final_ready = bool(relayvsr_x2 and final_ready)
+        face_options = dict(enabled=bool(face_refine_enabled and final_ready),
+                            requested=bool(face_refine_enabled), vae=vae,
+                            settings=face_refine_settings, export_profile={"codec": codec, "crf": crf, "preset": preset, "audio_bitrate": audio_bitrate},
+                            delivery={"save": bool(save_individual_clips), "editor": bool(editor_batch_requested)})
         sequence_mode = str(manifest.get("sequence_mode") or "ref2va").lower()
         if sequence_mode == "ref2va_independent":
             from .ref2va_independent import export_final as export_ref2va_independent_final
@@ -6127,8 +6287,9 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 codec=codec, crf=crf, preset=preset, audio_bitrate=audio_bitrate,
                 unique_id=unique_id, workflow=workflow, prompt=prompt,
                 project_autosave_settings=None,  # centralized after optional RelayVSR
-                save_individual_clips=bool(save_individual_clips),
-                editor_batch_requested=bool(editor_batch_requested),
+                face_refine_final_ready=face_options["enabled"],
+                save_individual_clips=bool(save_individual_clips and not face_options["enabled"]),
+                editor_batch_requested=bool(editor_batch_requested and not face_options["enabled"]),
             )
             info = (finished.get("ui", {}).get("h3_preview_info") or [{}])[0]
             return _finish_final_decode_and_autosave(
@@ -6136,6 +6297,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 fps=fps, workflow=workflow, prompt=prompt,
                 relay_enabled=relay_final_ready, relay_requested=bool(relayvsr_x2),
                 relay_detail=relayvsr_detail, autosave_settings=project_autosave_settings,
+                face_options=face_options,
                 clip_count=len(segments), frame_count=int(info.get("preview_frames", 0)),
                 audio_bitrate=audio_bitrate,
             )
@@ -6147,8 +6309,9 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 codec=codec, crf=crf, preset=preset, audio_bitrate=audio_bitrate,
                 unique_id=unique_id, workflow=workflow, prompt=prompt,
                 project_autosave_settings=None,  # centralized after optional RelayVSR
-                save_individual_clips=bool(save_individual_clips),
-                editor_batch_requested=bool(editor_batch_requested),
+                face_refine_final_ready=face_options["enabled"],
+                save_individual_clips=bool(save_individual_clips and not face_options["enabled"]),
+                editor_batch_requested=bool(editor_batch_requested and not face_options["enabled"]),
             )
             info = (finished.get("ui", {}).get("h3_preview_info") or [{}])[0]
             return _finish_final_decode_and_autosave(
@@ -6156,6 +6319,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 fps=fps, workflow=workflow, prompt=prompt,
                 relay_enabled=relay_final_ready, relay_requested=bool(relayvsr_x2),
                 relay_detail=relayvsr_detail, autosave_settings=project_autosave_settings,
+                face_options=face_options,
                 clip_count=len(segments), frame_count=int(info.get("preview_frames", 0)),
                 audio_bitrate=audio_bitrate,
             )
@@ -6165,13 +6329,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
 
         ffmpeg = _find_ffmpeg()
 
-        if str(output_directory).strip():
-            out_dir = Path(str(output_directory).strip()).expanduser().resolve()
-        elif folder_paths is not None:
-            out_dir = Path(folder_paths.get_output_directory()).resolve()
-        else:
-            out_dir = (Path.cwd() / "output").resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = _resolve_final_output_directory(output_directory)
 
         # clip_by_clip keeps its fast progressive-preview path, but now also
         # persists that complete current sequence after every rendered clip.
@@ -6204,18 +6362,18 @@ class MiniMaxH3MotionContextDiskFinalDecode:
             )
             progress.advance()  # preview encode/cache/concat completed
 
-            # Keep one continuously updated real file in the requested output
-            # directory.  Re-rendering the same candidate replaces it atomically,
-            # so clip-by-clip testing never creates a pile of numbered files.
+            # Preserve every persistent export, including candidate rerenders.
+            # The rolling browser preview remains separate from timestamped files.
             autosave_path = _replace_output_from_preview(
                 preview_path, out_dir, filename_prefix,
                 ffmpeg=ffmpeg, color_timeline=color_timeline,
+                copy_only=face_options["enabled"],
             )
             _embed_final_metadata_in_place(autosave_path, workflow=workflow, prompt=prompt)
             progress.advance()
 
             editor_batch = None
-            if bool(editor_batch_requested):
+            if bool(editor_batch_requested) and not face_options["enabled"]:
                 try:
                     live_manifest = _load_manifest_from_paths(data_path, manifest_path) or manifest
                     live_segments = [dict(x) for x in live_manifest.get("segments", [])]
@@ -6303,6 +6461,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 unique_id=unique_id, fps=fps, workflow=workflow, prompt=prompt,
                 relay_enabled=relay_final_ready, relay_requested=bool(relayvsr_x2),
                 relay_detail=relayvsr_detail, autosave_settings=project_autosave_settings,
+                face_options=face_options,
                 clip_count=len(segments), frame_count=total_frames,
                 audio_bitrate=audio_bitrate,
             )
@@ -6396,8 +6555,8 @@ class MiniMaxH3MotionContextDiskFinalDecode:
             export_profile=export_profile,
             audio_bitrate=audio_bitrate,
             token=token,
-            save_individual_clips=bool(save_individual_clips),
-            editor_batch_requested=bool(editor_batch_requested),
+            save_individual_clips=bool(save_individual_clips and not face_options["enabled"]),
+            editor_batch_requested=bool(editor_batch_requested and not face_options["enabled"]),
             workflow=workflow,
             prompt=prompt,
             progress=progress,
@@ -6442,6 +6601,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
             unique_id=unique_id, fps=fps, workflow=workflow, prompt=prompt,
             relay_enabled=relay_final_ready, relay_requested=bool(relayvsr_x2),
             relay_detail=relayvsr_detail, autosave_settings=project_autosave_settings,
+            face_options=face_options,
             clip_count=len(segments), frame_count=expected_frames,
             audio_bitrate=audio_bitrate,
         )

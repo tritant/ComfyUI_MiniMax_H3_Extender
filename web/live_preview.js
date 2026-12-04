@@ -463,21 +463,22 @@ function loadPreviewSource(node, state, url, options = null) {
 
 function applyPreviewVariant(node, state, variant, preserveTime = true) {
     const hasUpscale = Boolean(state?.relayVideoInfo?.filename);
-    const wanted = hasUpscale && variant === "upscale" ? "upscale" : "original";
-    const info = wanted === "upscale" ? state.relayVideoInfo : state.originalVideoInfo;
+    const hasDebug = Boolean(state?.debugVideoInfo?.filename);
+    const wanted = hasDebug && variant === "debug" ? "debug" : (hasUpscale && variant === "upscale" ? "upscale" : "original");
+    const info = wanted === "debug" ? state.debugVideoInfo : (wanted === "upscale" ? state.relayVideoInfo : state.originalVideoInfo);
     if (!info?.filename) return;
     const previousPosition = preserveTime ? Number(state.video.currentTime || 0) : null;
     const wasPlaying = preserveTime ? !state.video.paused : null;
     state.previewVariant = wanted;
     state.currentVideoInfo = { ...info };
-    state.colorTimeline = wanted === "upscale" ? [] : (state.originalColorTimeline || []);
+    state.colorTimeline = wanted !== "original" ? [] : (state.originalColorTimeline || []);
     syncPreviewColorFilter(state);
-    state.relayButton.style.display = hasUpscale ? "inline-block" : "none";
-    state.relayButton.textContent = wanted === "upscale" ? "ORIGINAL" : "UPSCALE ×2";
+    state.relayButton.style.display = hasUpscale && wanted !== "debug" ? "inline-block" : "none";
+    state.relayButton.textContent = wanted === "upscale" ? (state.faceRefineActive ? "FACE REFINE" : "ORIGINAL") : "UPSCALE ×2";
     state.relayButton.title = wanted === "upscale"
-        ? "Return to the original H3 video"
+        ? (state.faceRefineActive ? "Return to the FaceRefine video" : "Return to the original H3 video")
         : "View the RelayVSR ×2 result";
-    state.saveButton.disabled = false;
+    state.saveButton.disabled = wanted === "debug" || state.currentVideoInfo?.type === "output";
     loadPreviewSource(node, state, mediaUrl(info) + "&t=" + Date.now(), {
         seekTime: previousPosition,
         wasPlaying,
@@ -516,6 +517,7 @@ async function restorePreviewOnLoad(node, state, attempt = 0) {
             || String(relayWidgetValue ?? "").trim().toLowerCase() === "true";
         params.set("relay_enabled", relayEnabled ? "true" : "false");
         params.set("relay_detail", String(Number(getWidget(node, "relayvsr_detail")?.value ?? 50)));
+        params.set("face_refine_enabled", String(boolValue(getWidget(node,"face_refine_enabled")?.value,false)));
 
         const response = await fetch(
             api.apiURL("/h3_extender/restored_preview?" + params.toString())
@@ -544,12 +546,16 @@ async function restorePreviewOnLoad(node, state, attempt = 0) {
             ? `INTERRUPTED PREVIEW — ${clips}/${totalClips} clips (${frames} frames)`
             : `RESTORED PREVIEW — ${clips} clip${clips === 1 ? "" : "s"} (${frames} frames)`;
 
+        state.debugVideoInfo = null;
+        state.faceRefineActive = Boolean(payload.face_refine_ready);
+        state.rawVideoInfo = { ...(payload.neutral_video || payload.video) };
         state.originalVideoInfo = { ...payload.video };
+        if (state.faceRefineActive) state.label.textContent += " — FACE REFINE";
         state.relayVideoInfo = payload?.relay_video?.filename
             ? { ...payload.relay_video } : null;
         state.previewVariant = state.relayVideoInfo ? "upscale" : "original";
         state.relayButton.style.display = state.relayVideoInfo ? "inline-block" : "none";
-        state.relayButton.textContent = state.relayVideoInfo ? "ORIGINAL" : "UPSCALE ×2";
+        state.relayButton.textContent = state.relayVideoInfo ? (state.faceRefineActive ? "FACE REFINE" : "ORIGINAL") : "UPSCALE ×2";
         state.originalColorTimeline = Array.isArray(payload.color_timeline) ? payload.color_timeline : [];
         state.currentVideoInfo = state.relayVideoInfo ? { ...state.relayVideoInfo } : { ...payload.video };
         state.currentPreviewMeta = {
@@ -561,7 +567,7 @@ async function restorePreviewOnLoad(node, state, attempt = 0) {
         };
         state.currentFps = Number(payload.video?.frame_rate || state.currentFps || 24);
         state.colorTimeline = state.relayVideoInfo ? [] : (Array.isArray(payload.color_timeline) ? payload.color_timeline : []);
-        state.saveButton.disabled = false;
+        state.saveButton.disabled = state.currentVideoInfo?.type === "output";
         loadPreviewSource(node, state, mediaUrl(state.currentVideoInfo) + "&t=" + Date.now());
         state.restoreLoaded = true;
         state.restoreModeOverride = null;
@@ -579,10 +585,23 @@ async function restorePreviewOnLoad(node, state, attempt = 0) {
     }
 }
 
+// One DOM widget owns the complete preview area. FaceRefine is a fixed-height
+// child, not a second elastic ComfyUI widget row.
+function facePreviewExtraHeight(node) {
+    return [node?.__h3GlobalSettings, node?.__h3FaceRefine, node?.__h3RelaySettings]
+        .reduce((sum, section) => sum + (section ? section.height() + 6 : 0), 0);
+}
+
+function previewMinimumHeight(node) {
+    return PLAYER_MIN_HEIGHT + facePreviewExtraHeight(node);
+}
+
 function syncPlayerToNode(node, state, growNodeIfNeeded = false, retry = 0) {
     if (!node || !state?.widget || state.syncingPlayer) return;
 
     const mode = previewDomRenderMode(state.box);
+    const minH = previewMinimumHeight(node);
+    state.box.style.setProperty("--comfy-widget-min-height", `${minH}px`);
     if (mode === "pending") {
         if (retry < 12) {
             requestAnimationFrame(() =>
@@ -599,8 +618,8 @@ function syncPlayerToNode(node, state, growNodeIfNeeded = false, retry = 0) {
         const currentH = Number(node.size?.[1] || 0);
         const widgetY = Number(state.widget.last_y);
         const fallbackH = Number.isFinite(widgetY) && widgetY > 0
-            ? widgetY + PLAYER_MIN_HEIGHT + BOTTOM_PAD
-            : PLAYER_MIN_HEIGHT + 180;
+            ? widgetY + minH + BOTTOM_PAD
+            : minH + 180;
 
         // Recover a node that was already poisoned by the old resize feedback
         // loop, but otherwise never write Vue's allocated height back to size.
@@ -634,7 +653,7 @@ function syncPlayerToNode(node, state, growNodeIfNeeded = false, retry = 0) {
         // the row collapse until WidgetDOM remounts on page refresh. Preserve an
         // intrinsic minimum and let Vue stretch the player naturally.
         state.box.style.height = "auto";
-        state.box.style.minHeight = `${PLAYER_MIN_HEIGHT}px`;
+        state.box.style.minHeight = `${minH}px`;
         state.box.style.maxHeight = "none";
         state.box.style.flex = "1 1 auto";
         state.box.style.overflow = "visible";
@@ -677,7 +696,7 @@ function syncPlayerToNode(node, state, growNodeIfNeeded = false, retry = 0) {
             Number(node.size?.[0] || PLAYER_MIN_WIDTH)
         );
         let nodeH = Number(node.size?.[1] || 0);
-        const minimumNodeH = widgetY + PLAYER_MIN_HEIGHT + BOTTOM_PAD;
+        const minimumNodeH = widgetY + minH + BOTTOM_PAD;
         const returningFromNodes2 = state.lastRenderMode === "nodes2";
 
         if (returningFromNodes2) {
@@ -706,7 +725,7 @@ function syncPlayerToNode(node, state, growNodeIfNeeded = false, retry = 0) {
 
         const actualH = Number(node.size?.[1] || nodeH);
         const availableH = Math.max(
-            PLAYER_MIN_HEIGHT,
+            minH,
             actualH - widgetY - BOTTOM_PAD
         );
 
@@ -717,7 +736,7 @@ function syncPlayerToNode(node, state, growNodeIfNeeded = false, retry = 0) {
         state.lastRenderMode = "legacy";
         state.box.style.height = `${availableH}px`;
         state.video.style.height =
-            `${Math.max(80, availableH - LABEL_HEIGHT - PREVIEW_HEADER_GAP - 4)}px`;
+            `${Math.max(80, availableH - facePreviewExtraHeight(node) - LABEL_HEIGHT - PREVIEW_HEADER_GAP - 4)}px`;
         node.graph?.setDirtyCanvas(true, true);
     } finally {
         state.syncingPlayer = false;
@@ -726,7 +745,7 @@ function syncPlayerToNode(node, state, growNodeIfNeeded = false, retry = 0) {
 
 async function saveCurrentPreview(node, state) {
     const info = state?.currentVideoInfo;
-    if (!info?.filename || state.saveInProgress) return;
+    if (!info?.filename || info.type === "output" || state.saveInProgress || state.previewVariant === "debug") return;
 
     state.saveInProgress = true;
     const button = state.saveButton;
@@ -787,18 +806,269 @@ async function saveCurrentPreview(node, state) {
         }, 1800);
     } finally {
         state.saveInProgress = false;
-        if (button) button.disabled = !state.currentVideoInfo?.filename;
+        if (button) button.disabled = !state.currentVideoInfo?.filename || state.previewVariant === "debug";
     }
 }
 
+// FaceRefine uses two append-only native values for prompt/workflow serialization.
+// A DOM foldout edits those values without adding positional widgets.
+const FACE_FIELDS = [
+    ["max_faces",10,1,32,1],
+    ["min_face_height",12,4,256,1], ["max_face_height",180,8,1024,1],
+    ["confidence",0.20,0.05,0.95,0.05], ["crop_factor",2.2,1.2,3.0,0.05],
+    ["window_seconds",4.0,1,15,0.25], ["detect_cuts",true],
+    ["denoise",0.25,0.05,1,0.05], ["steps",2,1,100,1],
+    ["sampler_name","euler"], ["scheduler","simple"],
+    ["seed",42,0,Number.MAX_SAFE_INTEGER,1], ["blend",1,0,1,0.05],
+    ["colour_match",1,0,1,0.05], ["debug_face_boxes",false],
+];
+const FACE_TOOLTIPS = {
+    debug_face_boxes: "Temporary diagnostic preview only: yellow boxes show raw YOLO detections, green numbered boxes show faces selected for restoration. The saved video is unaffected.",
+    max_faces: "Maximum face tracks per shot. Up to five largest eligible faces are selected first, then the remaining slots use the restoration score. Higher values may require more sampling passes.",
+    min_face_height: "Minimum detected face height in source-video pixels. Lower values include more distant, tiny faces, which may be harder to restore reliably.",
+    max_face_height: "Maximum detected face height in source-video pixels. Larger faces are excluded; the correction fades near this limit. Raise it to include closer faces.",
+    confidence: "Minimum face-detector confidence. Lower values find more difficult or distant faces but may include false positives. Higher values are more selective.",
+    crop_factor: "Crop size relative to detected face height. Higher values keep more surrounding context; lower values crop tighter. Useful to tune artifacts or missing edges around turning heads.",
+    window_seconds: "Maximum temporal sampling window in seconds, adjusted to valid H3 frame lengths. Longer windows provide more temporal context but use more memory; shorter windows can help reduce VRAM usage.",
+    detect_cuts: "Detect shot changes and reset face tracking and temporal context at cuts. Recommended for videos containing multiple shots.",
+    denoise: "Strength of H3 restoration. Lower values preserve the original identity and appearance; higher values can repair stronger distortions but may alter faces or reduce temporal consistency.",
+    steps: "Number of FaceRefine sampling steps, independent of generation steps. Match the connected H3 model and LoRA; more steps take longer and do not always improve quality.",
+    sampler_name: "ComfyUI sampling algorithm used for FaceRefine. Choose a sampler compatible with the connected H3 model and LoRA.",
+    scheduler: "Noise schedule used for FaceRefine, independent of the generation SIGMAS. Changes how denoising is distributed over the sampling steps.",
+    seed: "Seed for atlas sampling noise. Keep it fixed for repeatable comparisons with the same inputs and settings; changing it can change the restored details.",
+    blend: "Opacity of the restored face regions over the original frames. 0 skips FaceRefine processing, 1 applies the full correction; intermediate values soften the effect.",
+    colour_match: "Strength of colour matching between restored face patches and the original frames. 0 disables matching; 1 applies full matching to help preserve the original lighting and colours.",
+};
+const FACE_DEFAULTS = Object.fromEntries(FACE_FIELDS.map(([key,value]) => [key,value]));
+function faceSettings(node) {
+    try {
+        const raw = JSON.parse(getWidget(node,"face_refine_settings")?.value || "{}");
+        return Object.fromEntries(FACE_FIELDS.map(([key, value]) => [key, raw && typeof raw === "object" && !Array.isArray(raw) && Object.hasOwn(raw,key) ? raw[key] : value]));
+    } catch (_) { return {...FACE_DEFAULTS}; }
+}
+function syncFaceDebugPreview(node) {
+    const state = node.__h3LivePreview;
+    if (!state) return;
+    const debug = faceSettings(node).debug_face_boxes === true;
+    if (debug && state.debugVideoInfo?.filename && state.previewVariant !== "debug") {
+        state.normalVariantBeforeDebug = state.previewVariant;
+        applyPreviewVariant(node, state, "debug");
+    } else if (!debug && state.previewVariant === "debug") {
+        const normal = state.normalVariantBeforeDebug || (state.relayVideoInfo ? "upscale" : "original");
+        applyPreviewVariant(node, state, normal);
+    }
+}
+function makeFaceSection(node) {
+    const enabled = getWidget(node,"face_refine_enabled");
+    const settings = getWidget(node,"face_refine_settings");
+    if (!enabled || !settings) return;
+    if (node.__h3FaceRefine) { node.__h3FaceRefine.refresh(); return node.__h3FaceRefine; }
+    hideCompatibilityWidget(node,"face_refine_enabled");
+    hideCompatibilityWidget(node,"face_refine_settings");
+    // Hidden values are still actual backend inputs, not merely UI state.
+    enabled.serializeValue = () => enabled.value;
+    settings.serializeValue = () => settings.value;
+    const box = document.createElement("div");
+    Object.assign(box.style,{width:"100%",boxSizing:"border-box",padding:"3px",fontSize:"12px",color:"var(--input-text,#ddd)",background:"var(--comfy-input-bg,#292929)",borderRadius:"4px"});
+    const header = document.createElement("div");
+    Object.assign(header.style,{display:"flex",alignItems:"center",gap:"6px",height:"26px"});
+    const fold = document.createElement("button"); fold.type="button";
+    fold.title="Expand or collapse FaceRefine settings without changing whether it is enabled";
+    Object.assign(fold.style,{flex:"1",textAlign:"left",cursor:"pointer"});
+    const toggle = document.createElement("button"); toggle.type="button";
+    toggle.title="Enable or disable FaceRefine on the completed video before RelayVSR. Does not regenerate the computed clips.";
+    header.append(fold,toggle); box.append(header);
+    const content = document.createElement("div");
+    Object.assign(content.style,{display:"none",paddingTop:"4px"});
+    box.append(content);
+    const inputs = new Map();
+    const changed = () => { node.graph?.setDirtyCanvas(true,true); node.graph?.change?.(); };
+    for (const [key,def,min,max,step] of FACE_FIELDS) {
+        const row = document.createElement("label");
+        Object.assign(row.style,{display:"flex",alignItems:"center",gap:"6px",height:"25px",justifyContent:"space-between"});
+        const text = document.createElement("span"); text.textContent=key;
+        row.title = text.title = FACE_TOOLTIPS[key];
+        let input;
+        if (typeof def === "string") {
+            // Use the same choices as the Extender sampler/scheduler widgets where available.
+            const other = (node.graph?._nodes || []).find(n => n.comfyClass === "MiniMaxH3Extender" || n.type === "MiniMaxH3Extender");
+            const values = other && getWidget(other,key)?.options?.values;
+            if (Array.isArray(values) && values.length) {
+                input=document.createElement("select");
+                for (const value of values) { const opt=document.createElement("option"); opt.value=value; opt.textContent=value; input.append(opt); }
+            } else { input=document.createElement("input"); input.type="text"; }
+        } else {
+            input=document.createElement("input");
+            input.type=typeof def === "boolean" ? "checkbox" : "number";
+            if (typeof def === "number") { input.min=String(min); input.max=String(max); input.step=String(step); }
+        }
+        input.title = FACE_TOOLTIPS[key];
+        Object.assign(input.style,{maxWidth:"54%",minWidth:"0",color:"var(--input-text,#ddd)",background:"var(--comfy-menu-bg,#222)"});
+        row.append(text,input); content.append(row); inputs.set(key,input);
+        input.addEventListener("change",()=>{
+            const current=faceSettings(node);
+            let value=typeof def==="boolean" ? input.checked : typeof def==="number" ? Number(input.value) : input.value;
+            if (typeof def==="number") {
+                if (!Number.isFinite(value) || input.value.trim()==="") value=current[key];
+                else value=Math.min(max,Math.max(min,value));
+                if (step===1) value=Math.round(value);
+            }
+            current[key]=value; settings.value=JSON.stringify(current); refresh(); changed();
+            if (key === "debug_face_boxes") syncFaceDebugPreview(node);
+        });
+    }
+    const note=document.createElement("div"); note.textContent="One automatically sized atlas per tracked face. Uses the connected MODEL, CLIP and video VAE.";
+    Object.assign(note.style,{fontSize:"10px",opacity:"0.8",lineHeight:"14px",height:"32px",overflow:"hidden"}); content.append(note);
+    const reset=document.createElement("button"); reset.type="button"; reset.textContent="Reset FaceRefine settings"; reset.style.height="24px";
+    reset.title="Restore all FaceRefine settings to their defaults without changing ON/OFF or the foldout state";
+    reset.addEventListener("click",()=>{settings.value=JSON.stringify(FACE_DEFAULTS);refresh();changed();syncFaceDebugPreview(node);}); content.append(reset);
+    const collapsedHeight=34, expandedHeight=collapsedHeight+FACE_FIELDS.length*25+60;
+    const opened=()=>node.properties?.h3_face_refine_open === true;
+    const height=()=>opened()?expandedHeight:collapsedHeight;
+    const refresh=()=>{
+        const current=faceSettings(node);
+        for (const [key,def] of FACE_FIELDS) {
+            const input=inputs.get(key);
+            if (typeof def==="boolean") input.checked=Boolean(current[key]);
+            else {
+                if (input.tagName==="SELECT" && !Array.from(input.options).some(opt=>opt.value===String(current[key]))) {
+                    const opt=document.createElement("option");opt.value=String(current[key]);opt.textContent=opt.value;input.append(opt);
+                }
+                input.value=String(current[key]);
+            }
+        }
+        fold.textContent=(opened()?"▾ ":"▸ ")+"Face Refine";
+        const on=enabled.value===true || enabled.value===1 || String(enabled.value).toLowerCase()==="true";
+        toggle.textContent=on?"ON":"OFF";toggle.style.color=on?"#9cdb9c":"";
+        content.style.display=opened()?"block":"none";
+        // The parent preview flexbox must never stretch this section, even
+        // when the node has been manually resized or restored from a workflow.
+        const h = `${height()}px`;
+        Object.assign(box.style, {height:h,minHeight:h,maxHeight:h,flex:`0 0 ${h}`,marginBottom:"6px",overflow:"hidden"});
+        const state = node.__h3LivePreview;
+        if (state) {
+            state.box.style.setProperty("--comfy-widget-min-height",`${previewMinimumHeight(node)}px`);
+            state.currentHeight = Math.max(previewMinimumHeight(node),state.currentHeight);
+            if (previewDomRenderMode(state.box) === "nodes2") state.box.style.minHeight = `${previewMinimumHeight(node)}px`;
+        }
+    };
+    fold.addEventListener("click",()=>{
+        const before=height();
+        const state=node.__h3LivePreview;
+        const previousHeight=state?.currentHeight;
+        node.properties ||= {}; node.properties.h3_face_refine_open=!opened(); refresh();
+        if (state && previewDomRenderMode(state.box)==="legacy") {
+            const delta=height()-before;
+            // Update the DOM widget's own size before asking LiteGraph to
+            // resize, otherwise its old expanded minimum can prevent shrinking.
+            state.currentHeight=Math.max(previewMinimumHeight(node),previousHeight+delta);
+            state.box.style.height=`${state.currentHeight}px`;
+            node.setSize?.([node.size[0],Math.max(previewMinimumHeight(node),node.size[1]+delta)]);
+        }
+        changed(); requestAnimationFrame(()=>syncPlayerToNode(node,state,true));
+    });
+    toggle.addEventListener("click",()=>{enabled.value=!(enabled.value===true || enabled.value===1 || String(enabled.value).toLowerCase()==="true");refresh();changed();});
+    node.__h3FaceRefine={box,height,refresh}; refresh(); return node.__h3FaceRefine;
+}
+
+// Keep native widgets in their original positions for workflow/prompt compatibility.
+const GLOBAL_FIELDS = [
+    ["filename_prefix", "text", "Filename prefix for final exports."],
+    ["output_directory", "text", "Output subdirectory, relative to ComfyUI/output. Empty uses the default output folder."],
+    ["codec", ["H.264", "H.264 CPU (libx264)", "H.265 / HEVC", "FFV1 lossless"], "Video codec. H.264 uses NVENC when available, with CPU fallback; FFV1 is lossless."],
+    ["crf", [0,51,1], "Compression quality: lower values preserve more detail and increase file size. Ignored for lossless FFV1."],
+    ["preset", ["ultrafast","superfast","veryfast","faster","fast","medium","slow"], "Encoding speed/efficiency tradeoff; slower presets can improve compression."],
+    ["audio_bitrate", ["128k","192k","256k","320k"], "Audio encoding bitrate."],
+    ["autoplay", "checkbox", "Automatically play the preview after rendering or loading."],
+    ["auto_save_project", "checkbox", "Save a portable .ext project alongside the completed Full Batch video."],
+    ["save_individual_clips", "checkbox", "Export individual final clips alongside the assembled video."],
+];
+const RELAY_FIELDS = [["relayvsr_detail", [0,100,1], "RelayVSR detail strength in percent: 0 is bicubic-like, 100 applies full generated detail."]];
+function makeNativeSettingsSection(node, slot, property, title, fields, toggleName, defaultOpen) {
+    if (node[slot]) { node[slot].refresh(); return node[slot]; }
+    const widgets = fields.map(([key]) => getWidget(node,key));
+    const enabled = toggleName ? getWidget(node,toggleName) : null;
+    if (widgets.some(w=>!w) || (toggleName && !enabled)) return;
+    for (const widget of [...widgets, ...(enabled?[enabled]:[])]) {
+        hideCompatibilityWidget(node,widget.name);
+        widget.serializeValue=()=>widget.value;
+    }
+    const box=document.createElement("div");
+    Object.assign(box.style,{width:"100%",boxSizing:"border-box",padding:"3px",fontSize:"12px",color:"var(--input-text,#ddd)",background:"var(--comfy-input-bg,#292929)",borderRadius:"4px"});
+    const header=document.createElement("div");
+    Object.assign(header.style,{display:"flex",alignItems:"center",gap:"6px",height:"26px"});
+    const fold=document.createElement("button"); fold.type="button";
+    fold.title=`Expand or collapse ${title} without changing settings`;
+    Object.assign(fold.style,{flex:"1",textAlign:"left",cursor:"pointer"});
+    header.append(fold); box.append(header);
+    const toggle=enabled?document.createElement("button"):null;
+    if(toggle){toggle.type="button";toggle.title="Enable or disable the additional RelayVSR ×2 export of the finished video.";header.append(toggle);}
+    const content=document.createElement("div"); content.style.paddingTop="4px"; box.append(content);
+    const changed=()=>{node.graph?.setDirtyCanvas(true,true);node.graph?.change?.();};
+    const opened=()=>node.properties?.[property] ?? defaultOpen;
+    const height=()=>34+(opened()?fields.length*25+6:0);
+    const inputs=[];
+    for(const [i,[key,kind,tip]] of fields.entries()){
+        const widget=widgets[i];
+        const row=document.createElement("label"), label=document.createElement("span");label.textContent=key;
+        Object.assign(row.style,{display:"flex",alignItems:"center",gap:"6px",height:"25px",justifyContent:"space-between"});
+        const numeric=Array.isArray(kind)&&typeof kind[0]==="number";
+        const choices=Array.isArray(kind)&&!numeric;
+        const input=document.createElement(choices?"select":"input");
+        if(choices){for(const value of kind){const opt=document.createElement("option");opt.value=value;opt.textContent=value;input.append(opt);}}
+        else {input.type=numeric?"number":kind;if(numeric){input.min=String(kind[0]);input.max=String(kind[1]);input.step=String(kind[2]);}}
+        row.title=label.title=input.title=tip;
+        Object.assign(input.style,{maxWidth:"54%",minWidth:"0",color:"var(--input-text,#ddd)",background:"var(--comfy-menu-bg,#222)"});
+        row.append(label,input);content.append(row);inputs.push(input);
+        input.addEventListener("change",()=>{
+            let value=kind==="checkbox"?input.checked:numeric?Number(input.value):input.value;
+            if(numeric){if(!Number.isFinite(value)||input.value.trim()==="")value=widget.value;else value=Math.round(Math.max(kind[0],Math.min(kind[1],value)));}
+            widget.value=value;refresh();changed();
+        });
+    }
+    function refresh(){
+        for(const [i,[key,kind]] of fields.entries()){
+            const input=inputs[i], value=widgets[i].value;
+            if(kind==="checkbox")input.checked=boolValue(value,false);
+            else {
+                if(input.tagName==="SELECT"&&!Array.from(input.options||input.children).some(opt=>opt.value===String(value))){const opt=document.createElement("option");opt.value=String(value);opt.textContent=opt.value;input.append(opt);}
+                input.value=String(value??"");
+            }
+        }
+        fold.textContent=(opened()?"▾ ":"▸ ")+title;
+        if(toggle){const on=boolValue(enabled.value,false);toggle.textContent=on?"ON":"OFF";toggle.style.color=on?"#9cdb9c":"";}
+        content.style.display=opened()?"block":"none";
+        const h=`${height()}px`;
+        Object.assign(box.style,{height:h,minHeight:h,maxHeight:h,flex:`0 0 ${h}`,marginBottom:"6px",overflow:"hidden"});
+        const state=node.__h3LivePreview;
+        if(state){const minH=previewMinimumHeight(node);state.box.style.setProperty("--comfy-widget-min-height",`${minH}px`);state.currentHeight=Math.max(minH,state.currentHeight);if(previewDomRenderMode(state.box)==="nodes2")state.box.style.minHeight=`${minH}px`;}
+    }
+    fold.addEventListener("click",()=>{
+        const before=height(),state=node.__h3LivePreview,previousHeight=state?.currentHeight;
+        node.properties ||= {};node.properties[property]=!opened();refresh();
+        if(state&&previewDomRenderMode(state.box)==="legacy"){
+            const delta=height()-before;
+            state.currentHeight=Math.max(previewMinimumHeight(node),previousHeight+delta);
+            state.box.style.height=`${state.currentHeight}px`;
+            node.setSize?.([node.size[0],Math.max(previewMinimumHeight(node),node.size[1]+delta)]);
+        }
+        changed();requestAnimationFrame(()=>syncPlayerToNode(node,state,true));
+    });
+    toggle?.addEventListener("click",()=>{enabled.value=!boolValue(enabled.value,false);refresh();changed();});
+    node[slot]={box,height,refresh};refresh();return node[slot];
+}
+
 function makePlayer(node) {
+    const global = makeNativeSettingsSection(node,"__h3GlobalSettings","h3_global_settings_open","Global Settings",GLOBAL_FIELDS,null,true);
+    const face = makeFaceSection(node);
+    const relay = makeNativeSettingsSection(node,"__h3RelaySettings","h3_relay_settings_open","RelayVSR",RELAY_FIELDS,"relayvsr_x2",false);
     if (node.__h3LivePreview) return node.__h3LivePreview;
 
     const box = document.createElement("div");
     box.style.width = "100%";
-    box.style.height = `${PLAYER_MIN_HEIGHT}px`;
-    box.style.minHeight = `${PLAYER_MIN_HEIGHT}px`;
-    box.style.setProperty("--comfy-widget-min-height", `${PLAYER_MIN_HEIGHT}px`);
+    box.style.height = `${previewMinimumHeight(node)}px`;
+    box.style.minHeight = `${previewMinimumHeight(node)}px`;
+    box.style.setProperty("--comfy-widget-min-height", `${previewMinimumHeight(node)}px`);
     box.style.boxSizing = "border-box";
     box.style.display = "flex";
     box.style.flexDirection = "column";
@@ -809,6 +1079,7 @@ function makePlayer(node) {
     const header = document.createElement("div");
     header.style.height = `${LABEL_HEIGHT}px`;
     header.style.minHeight = `${LABEL_HEIGHT}px`;
+    header.style.flex = "0 0 auto";
     header.style.display = "flex";
     header.style.alignItems = "center";
     header.style.gap = "8px";
@@ -863,6 +1134,9 @@ function makePlayer(node) {
     video.style.background = "#000";
     video.style.borderRadius = "4px";
 
+    if (global) box.appendChild(global.box);
+    if (face) box.appendChild(face.box);
+    if (relay) box.appendChild(relay.box);
     box.appendChild(header);
     box.appendChild(video);
 
@@ -872,8 +1146,11 @@ function makePlayer(node) {
         label,
         saveButton,
         relayButton,
+        debugVideoInfo: null,
         video,
         originalVideoInfo: null,
+        rawVideoInfo: null,
+        faceRefineActive: false,
         relayVideoInfo: null,
         originalColorTimeline: [],
         previewVariant: "original",
@@ -883,7 +1160,7 @@ function makePlayer(node) {
         currentFps: 24,
         colorTimeline: [],
         saveInProgress: false,
-        currentHeight: PLAYER_MIN_HEIGHT,
+        currentHeight: previewMinimumHeight(node),
         syncingPlayer: false,
         lastRenderMode: null,
         legacyNodeHeight: null,
@@ -909,7 +1186,7 @@ function makePlayer(node) {
     const widget = node.addDOMWidget("h3_live_preview", "preview", box, {
         serialize: false,
         hideOnZoom: false,
-        getMinHeight: () => PLAYER_MIN_HEIGHT,
+        getMinHeight: () => previewMinimumHeight(node),
         getHeight: () => state.currentHeight,
         afterResize: (resizedNode) => {
             const mode = previewDomRenderMode(box);
@@ -917,7 +1194,8 @@ function makePlayer(node) {
                 // Current WidgetDOM.vue already stretches its child. Keep only
                 // an intrinsic minimum; never write a percentage height back.
                 box.style.height = "auto";
-                box.style.minHeight = `${PLAYER_MIN_HEIGHT}px`;
+                box.style.minHeight = `${previewMinimumHeight(node)}px`;
+                box.style.setProperty("--comfy-widget-min-height", `${previewMinimumHeight(node)}px`);
                 box.style.maxHeight = "none";
                 box.style.flex = "1 1 auto";
                 box.style.overflow = "visible";
@@ -935,6 +1213,7 @@ function makePlayer(node) {
     state.widget = widget;
     saveButton.addEventListener("click", () => saveCurrentPreview(node, state));
     relayButton.addEventListener("click", () => {
+        if (state.previewVariant === "debug") return;
         applyPreviewVariant(node, state, state.previewVariant === "upscale" ? "original" : "upscale");
     });
 
@@ -980,6 +1259,9 @@ function clearPreviewForNewProject(ownerId) {
         state.restoreMotionOverride = null;
         state.currentVideoInfo = null;
         state.originalVideoInfo = null;
+        state.debugVideoInfo = null;
+        state.rawVideoInfo = null;
+        state.faceRefineActive = false;
         state.relayVideoInfo = null;
         state.previewVariant = "original";
         state.relayButton.style.display = "none";
@@ -1014,6 +1296,9 @@ function refreshImportedProjectPreview(ownerId, generationMode = null, motionCon
         state.restoreMotionOverride = motionContext == null ? null : boolValue(motionContext, true);
         state.currentVideoInfo = null;
         state.originalVideoInfo = null;
+        state.debugVideoInfo = null;
+        state.rawVideoInfo = null;
+        state.faceRefineActive = false;
         state.relayVideoInfo = null;
         state.previewVariant = "original";
         state.relayButton.style.display = "none";
@@ -1091,8 +1376,20 @@ app.registerExtension({
                 if (String(findUpstreamExtenderId(node)) !== String(ownerId)) continue;
                 const state = makePlayer(node);
                 const changed = JSON.stringify(state.originalColorTimeline || []) !== JSON.stringify(timeline);
+                if (changed && state.debugVideoInfo) {
+                    state.debugVideoInfo = null;
+                    if (state.previewVariant === "debug") applyPreviewVariant(node,state,"original");
+                }
+                if (state.faceRefineActive && state.rawVideoInfo?.filename) {
+                    state.faceRefineActive = false;
+                    state.originalVideoInfo = {...state.rawVideoInfo};
+                    state.originalColorTimeline = timeline;
+                    state.relayVideoInfo = null;
+                    applyPreviewVariant(node,state,"original");
+                    state.label.textContent = "ORIGINAL PREVIEW — postprocessing must be rerun";
+                }
                 state.originalColorTimeline = timeline;
-                state.colorTimeline = state.previewVariant === "upscale" ? [] : timeline;
+                state.colorTimeline = state.previewVariant !== "original" ? [] : timeline;
                 // A fresh manual color edit makes the previously rendered x2
                 // movie stale. Do not keep offering it beside the new original.
                 if (changed && state.relayVideoInfo?.filename) {
@@ -1212,14 +1509,21 @@ app.registerExtension({
                 state.label.title = "";
             }
 
+            const faceReady = Boolean(meta?.face_refine_ready);
+            if (faceReady) state.label.textContent += " — FACE REFINE";
+            if (meta?.face_refine_error) { state.label.textContent += " — FACE REFINE FAILED"; state.label.title=String(meta.face_refine_error); }
+            if (meta?.face_refine_warning) { state.label.textContent += " — FACE REFINE PREVIEW UNAVAILABLE"; state.label.title=String(meta.face_refine_warning); }
+            if (meta?.individual_clips_error) { state.label.textContent += " — CLIP EXPORT FAILED"; state.label.title=String(meta.individual_clips_error); }
+            state.faceRefineActive = faceReady;
+            state.rawVideoInfo = { ...(message?.h3_neutral_video?.[0] || info) };
             state.originalVideoInfo = { ...info };
             state.relayVideoInfo = message?.h3_relay_video?.[0]?.filename
                 ? { ...message.h3_relay_video[0] } : null;
-            state.originalColorTimeline = Array.isArray(meta?.color_timeline) ? meta.color_timeline : [];
+            state.originalColorTimeline = !faceReady && Array.isArray(meta?.color_timeline) ? meta.color_timeline : [];
             state.previewVariant = state.relayVideoInfo ? "upscale" : "original";
             state.relayButton.style.display = state.relayVideoInfo ? "inline-block" : "none";
-            state.relayButton.textContent = state.relayVideoInfo ? "ORIGINAL" : "UPSCALE ×2";
-            state.currentVideoInfo = state.relayVideoInfo ? { ...state.relayVideoInfo } : { ...info };
+            state.relayButton.textContent = state.relayVideoInfo ? (state.faceRefineActive ? "FACE REFINE" : "ORIGINAL") : "UPSCALE ×2";
+            state.currentVideoInfo = state.relayVideoInfo ? { ...state.relayVideoInfo } : { ...state.originalVideoInfo };
             state.currentPreviewMeta = {
                 clip_count: Number(meta?.preview_clips || meta?.total_clips || 0),
                 frame_count: Number(meta?.preview_frames || 0),
@@ -1227,8 +1531,14 @@ app.registerExtension({
             };
             state.currentFps = Number(info.frame_rate || state.currentFps || 24);
             state.colorTimeline = state.relayVideoInfo ? [] : state.originalColorTimeline;
-            state.saveButton.disabled = false;
-            loadPreviewSource(this, state, mediaUrl(state.currentVideoInfo) + "&t=" + Date.now());
+            state.debugVideoInfo = message?.h3_face_debug_video?.[0]?.filename ? { ...message.h3_face_debug_video[0] } : null;
+            if (state.debugVideoInfo && faceSettings(this).debug_face_boxes) {
+                state.normalVariantBeforeDebug = state.previewVariant;
+                applyPreviewVariant(this, state, "debug", false);
+            } else {
+                state.saveButton.disabled = state.currentVideoInfo?.type === "output";
+                loadPreviewSource(this, state, mediaUrl(state.currentVideoInfo) + "&t=" + Date.now());
+            }
 
             // Do not reset a node the user already enlarged.
             // Only enforce the minimum if necessary, then fit the player

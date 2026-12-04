@@ -764,6 +764,8 @@ def _ensure_plan_video_cache(
                         adjustment,
                     )
                     os.replace(final_temp, final_path)
+                    from .face_refine_delivery import capture_rgb
+                    capture_rgb(final_path, plan_decoded[:int(visible_frames)], fps, adjustment)
                 finally:
                     try:
                         final_temp.unlink(missing_ok=True)
@@ -1596,6 +1598,7 @@ def export_fl2va_final(
     project_autosave_settings=None,
     save_individual_clips=False,
     editor_batch_requested=False,
+    face_refine_final_ready=False,
 ):
     """Decode FL2VA plans as independent hard cuts.
 
@@ -1627,13 +1630,7 @@ def export_fl2va_final(
         raise ValueError(f"FL2VA Final Decode fps is {manifest.get('fps')}, export requested {fps}.")
 
     ffmpeg = d._find_ffmpeg()
-    if str(output_directory).strip():
-        out_dir = Path(str(output_directory).strip()).expanduser().resolve()
-    elif d.folder_paths is not None:
-        out_dir = Path(d.folder_paths.get_output_directory()).resolve()
-    else:
-        out_dir = (Path.cwd() / "output").resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = d._resolve_final_output_directory(output_directory)
 
     effective_mode = str(cache.get("run_mode", "full_batch")) if isinstance(cache, dict) else "full_batch"
     source_meta = d._source_meta(manifest)
@@ -1765,6 +1762,7 @@ def export_fl2va_final(
             filename_prefix,
             ffmpeg=ffmpeg,
             color_timeline=color_timeline,
+            copy_only=bool(face_refine_final_ready),
         )
         d._embed_final_metadata_in_place(autosave_path, workflow=workflow, prompt=prompt)
         progress.advance()

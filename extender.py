@@ -105,7 +105,7 @@ from .ref2va_independent import (
     run as _run_ref2va_independent,
 )
 
-BUILD = "minimax-h3-extender-v3.1.2-RelayVSR"
+BUILD = "minimax-h3-extender-v3.2.0"
 _LOG = logging.getLogger(__name__)
 FPS = 24
 AUDIO_LATENT_FPS = 40
@@ -4000,9 +4000,17 @@ def _build_project_archive(owner_id, requested_name, project_payload, output_pat
     )
     cache_owner = _project_cache_owner_id(owner_id, generation_mode, motion_context)
     pre_compact_data, _ = _chain_paths(cache_owner)
+    face_requested = bool(isinstance(final_settings, dict) and final_settings.get("face_refine_enabled", False))
+    face_before = None
+    if face_requested:
+        from .face_refine_final import current_face_cache, relay_matches_face, face_cache_paths
+        face_before = current_face_cache(pre_compact_data)
+        relay_requested_for_project = bool(relay_requested_for_project and relay_matches_face(pre_compact_data, face_before))
+    pre_face_semantics = (_h3_semantic_signature(_load_manifest_from_paths(*_chain_paths(cache_owner)))
+                          if face_before is not None else None)
     relay_was_current = bool(
         relay_requested_for_project and relay_cache_is_current(
-            pre_compact_data, expected_detail=expected_relay_detail
+            pre_compact_data, expected_detail=expected_relay_detail, expected_face_source=face_requested
         )
     )
     pre_compact_manifest = _load_manifest_from_paths(*_chain_paths(cache_owner)) if relay_was_current else None
@@ -4030,6 +4038,13 @@ def _build_project_archive(owner_id, requested_name, project_payload, output_pat
             print(f"[WARNING] MiniMax H3 Extender: independent Ref2VA Save Project compaction skipped: {exc}")
 
     snapshot = _project_cache_snapshot(owner_id, project_payload)
+    face_snapshot = None
+    if face_before is not None and snapshot is not None and pre_face_semantics == _h3_semantic_signature(snapshot["manifest"]):
+        # Rebind after compaction only when the visible timeline stayed identical.
+        face_meta = dict(face_before[1])
+        face_meta["h3_state"] = _h3_cache_identity(snapshot["data_path"], snapshot["manifest"])
+        _write_json_atomic(face_cache_paths(snapshot["data_path"])[1], face_meta)
+        face_snapshot = (face_before[0], face_meta)
     # The physical cache may have been compacted by Save Project. Its byte
     # offsets/mtime changed, but its clips are the same. Rebind ONLY a Relay
     # cache proven valid immediately before that compaction.
@@ -4085,7 +4100,7 @@ def _build_project_archive(owner_id, requested_name, project_payload, output_pat
     if snapshot is not None and relay_requested_for_project:
         candidate_video, candidate_sidecar = _project_relay_cache_paths(snapshot["data_path"])
         if relay_cache_is_current(
-            snapshot["data_path"], snapshot["manifest"], expected_detail=expected_relay_detail
+            snapshot["data_path"], snapshot["manifest"], expected_detail=expected_relay_detail, expected_face_source=face_requested
         ):
             relay_video, relay_sidecar = candidate_video, candidate_sidecar
             relay_metadata = json.loads(relay_sidecar.read_text(encoding="utf-8"))
@@ -4129,6 +4144,7 @@ def _build_project_archive(owner_id, requested_name, project_payload, output_pat
             "has_committed_preview": bool(snapshot and snapshot["preview_path"].exists()),
             "has_portable_full_preview": bool(snapshot and snapshot.get("preview_is_full", False)),
             "has_decoded_audio_cache": bool(snapshot and int(snapshot.get("audio_limit", 0)) > 0),
+            "face_refine_final": bool(face_snapshot),
             "relayvsr_x2": {
                 "present": bool(relay_video is not None and relay_sidecar is not None),
                 "video": "cache/relayvsr_x2.mp4" if relay_video is not None and relay_sidecar is not None else "",
@@ -4218,6 +4234,12 @@ def _build_project_archive(owner_id, requested_name, project_payload, output_pat
                 compress_type=zipfile.ZIP_STORED,
             )
 
+        if face_snapshot is not None:
+            zf.write(face_snapshot[0], arcname="cache/face_final.mp4", compress_type=zipfile.ZIP_STORED)
+            portable_face_meta = dict(face_snapshot[1])
+            portable_face_meta.pop("preview_file", None)  # Local fallback filename, not portable.
+            zf.writestr("cache/face_final.json", json.dumps(portable_face_meta), compress_type=zipfile.ZIP_DEFLATED)
+
         if relay_video is not None and relay_sidecar is not None:
             zf.write(
                 relay_video,
@@ -4297,6 +4319,8 @@ def _replace_cache_transaction(
     new_relay_sidecar=None,
     generation_mode="ref2va",
     motion_context=True,
+    new_face_video=None,
+    new_face_sidecar=None,
 ):
     mode = _normalize_generation_mode(generation_mode)
     random_access = mode == "fl2va" or (mode == "ref2va" and not bool(motion_context))
@@ -4318,6 +4342,7 @@ def _replace_cache_transaction(
     targets = [
         target_data, target_manifest, target_preview, target_preview_video, target_audio,
         target_relay_video, target_relay_sidecar,
+        target_data.with_suffix(".face_final.mp4"), target_data.with_suffix(".face_final.json"),
     ]
     backups = []
     token = uuid.uuid4().hex[:10]
@@ -4354,6 +4379,9 @@ def _replace_cache_transaction(
                 os.replace(str(new_relay_video), target_relay_video)
             if new_relay_sidecar is not None and Path(new_relay_sidecar).exists():
                 os.replace(str(new_relay_sidecar), target_relay_sidecar)
+            if new_face_video is not None and new_face_sidecar is not None:
+                os.replace(str(new_face_video), target_data.with_suffix(".face_final.mp4"))
+                os.replace(str(new_face_sidecar), target_data.with_suffix(".face_final.json"))
         # No imported cache means an intentionally empty project. The old cache
         # remains only in backups until this transaction succeeds.
     except Exception:
@@ -4390,6 +4418,8 @@ def _import_project_archive(owner_id, archive_path):
     new_final_video_dir = work_root / "final_video"
     new_relay_video = work_root / "relayvsr_x2.mp4"
     new_relay_sidecar = work_root / "relayvsr_x2.json"
+    new_face_video = new_data.with_suffix(".face_final.mp4")
+    new_face_sidecar = new_data.with_suffix(".face_final.json")
     continuity_restore = []
 
     try:
@@ -4428,6 +4458,7 @@ def _import_project_archive(owner_id, archive_path):
                 isinstance(loaded_final_settings, dict)
                 and loaded_final_settings.get("relayvsr_x2", False)
             )
+            loaded_face_requested = bool(isinstance(loaded_final_settings, dict) and loaded_final_settings.get("face_refine_enabled", False))
             try:
                 loaded_relay_detail = float((loaded_final_settings or {}).get("relayvsr_detail", 50)) / 100.0
             except (ValueError, TypeError):
@@ -4696,6 +4727,7 @@ def _import_project_archive(owner_id, archive_path):
                             relay_meta = json.loads(new_relay_sidecar.read_text(encoding="utf-8"))
                             if (not isinstance(relay_meta, dict)
                                     or int(relay_meta.get("format", 0) or 0) != 1
+                                    or bool(relay_meta.get("face_source", False)) != loaded_face_requested
                                     or not re.fullmatch(r"[0-9a-f]{64}", str(relay_meta.get("source_sha256", "")))
                                     or not isinstance(relay_meta.get("h3_state"), dict)
                                     or abs(float(relay_meta.get("detail", -1)) - loaded_relay_detail) > 1e-8):
@@ -4714,6 +4746,20 @@ def _import_project_archive(owner_id, archive_path):
                 imported_manifest = _load_manifest_from_paths(new_data, new_manifest)
                 if imported_manifest is None:
                     raise ValueError("MiniMax H3 Extender Project: cache manifest is empty.")
+
+                imported_face = None
+                if loaded_face_requested and "cache/face_final.mp4" in names and "cache/face_final.json" in names:
+                    if 0 < zf.getinfo("cache/face_final.json").file_size <= 256 * 1024:
+                        from .face_refine_final import current_face_cache
+                        _zip_copy_member(zf, "cache/face_final.mp4", new_face_video)
+                        _zip_copy_member(zf, "cache/face_final.json", new_face_sidecar)
+                        imported_face = current_face_cache(new_data, imported_manifest, portable=True)
+                if imported_face is None:
+                    new_face_video.unlink(missing_ok=True)
+                    new_face_sidecar.unlink(missing_ok=True)
+                if loaded_face_requested and (imported_face is None or not relay_meta or relay_meta.get("source_sha256") != imported_face[1]["source_sha256"]):
+                    new_relay_video.unlink(missing_ok=True)
+                    new_relay_sidecar.unlink(missing_ok=True)
 
                 if new_relay_video.exists() and new_relay_sidecar.exists():
                     from .relayvsr_final import _h3_cache_identity
@@ -4788,6 +4834,19 @@ def _import_project_archive(owner_id, archive_path):
                         relay_meta["h3_state"] = post_import_state
                         relay_meta.pop("h3_original_output", None)
                         _write_json_atomic(new_relay_sidecar, relay_meta)
+
+                if imported_face is not None:
+                    from .relayvsr_final import _h3_cache_identity
+                    face_state = _h3_cache_identity(new_data, imported_manifest)
+                    face_meta = imported_face[1]
+                    if face_meta["h3_state"]["manifest_sha256"] == face_state["manifest_sha256"]:
+                        face_meta["h3_state"] = face_state
+                        _write_json_atomic(new_face_sidecar, face_meta)
+                    else:
+                        new_face_video.unlink(missing_ok=True)
+                        new_face_sidecar.unlink(missing_ok=True)
+                        new_relay_video.unlink(missing_ok=True)
+                        new_relay_sidecar.unlink(missing_ok=True)
 
                 imported_resolution = _base_resolution_from_manifest(imported_manifest)
                 if imported_resolution is not None:
@@ -4930,6 +4989,8 @@ def _import_project_archive(owner_id, archive_path):
                 ),
                 generation_mode=generation_mode,
                 motion_context=motion_context,
+                new_face_video=new_face_video if new_face_video.exists() else None,
+                new_face_sidecar=new_face_sidecar if new_face_sidecar.exists() else None,
             )
 
             # Portable .ext projects are intentionally single-mode/context. The frontend
@@ -5048,6 +5109,84 @@ PROJECT_SETTING_NAMES = (
     "context_length", "audio_context_length", "clips_json",
     "resolution_mode", "megapixels", "refs_json", "generation_mode", "motion_context",
 )
+
+
+class _FaceRefineRuntimeCache(dict):
+    """Existing disk-cache handle plus non-serialized, live model references.
+
+    Dict entries remain the original JSON-compatible metadata. The references
+    live only as attributes of this ComfyUI output, never in the manifest or
+    project snapshot, and require no extra model clone or global registry.
+    """
+    __slots__ = ("_face_refine_refs", "_face_refine_lease")
+
+    @property
+    def face_refine_runtime(self):
+        lease = getattr(self, "_face_refine_lease", None)
+        if lease and lease["values"]:
+            return lease["values"]
+        return tuple(ref() if ref is not None else None
+                     for ref in getattr(self, "_face_refine_refs", (None, None)))
+
+    @face_refine_runtime.setter
+    def face_refine_runtime(self, values):
+        import weakref
+        # Never pin upstream model/CLIP in an otherwise small output cache.
+        refs = []
+        for value in values:
+            try:
+                refs.append(weakref.ref(value) if value is not None else None)
+            except TypeError:
+                refs.append(None)  # No strong-reference fallback.
+        self._face_refine_refs = tuple(refs)
+
+    def release_face_refine_runtime(self, final_id=None):
+        lease = getattr(self, "_face_refine_lease", None)
+        if lease is not None:
+            if final_id is None:
+                lease["consumers"].clear()
+            else:
+                lease["consumers"].discard(str(final_id))
+            if not lease["consumers"]:
+                lease["values"] = ()
+
+
+def _carry_face_refine_runtime(function):
+    """Attach the active upstream MODEL and CLIP after all three mode paths.
+
+    Carry weak references when FaceRefine is OFF. An ON prompt holds a
+    temporary lease until the connected Final Decode consumes it.
+    """
+    signature = inspect.signature(function)
+
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        inputs = bound.arguments
+        consumers = set()
+        if inputs.get("prompt"):
+            from .face_refine_delivery import capture_scope, prompt_face_consumers
+            consumers = prompt_face_consumers(inputs["prompt"], inputs.get("unique_id"))
+            with capture_scope(bool(consumers)):
+                result = function(*args, **kwargs)
+        else:
+            result = function(*args, **kwargs)
+        cache = result["result"][0]
+        if not isinstance(cache, dict):
+            return result
+        mode = _normalize_generation_mode(inputs.get("generation_mode", "ref2va"))
+        active_model = (inputs.get("kwargs", {}).get("fl2va_model")
+                        if mode == "fl2va" else inputs.get("model"))
+        handle = _FaceRefineRuntimeCache(cache)
+        handle.face_refine_runtime = (active_model, inputs.get("clip"))
+        if consumers:
+            handle._face_refine_lease = {"values": (active_model, inputs.get("clip")), "consumers": consumers}
+        result = dict(result)
+        result["result"] = (handle, *result["result"][1:])
+        return result
+
+    return wrapped
 
 
 def _capture_full_batch_project(function):
@@ -6077,6 +6216,7 @@ class MiniMaxH3Extender:
             ),
         }
 
+    @_carry_face_refine_runtime
     @_capture_full_batch_project
     def extend(
         self,

@@ -112,6 +112,8 @@ const FINAL_PROJECT_WIDGETS = [
     "save_individual_clips",
     "relayvsr_x2",
     "relayvsr_detail",
+    "face_refine_enabled",
+    "face_refine_settings",
 ];
 
 function boolValue(value, defaultValue = true) {
@@ -4790,11 +4792,20 @@ function applyProjectPayload(node, runtime, projectPayload) {
         if (!Object.prototype.hasOwnProperty.call(finalSettings, "relayvsr_detail")) {
             setWidgetValue(finalNode, "relayvsr_detail", 50);
         }
+        if (!Object.prototype.hasOwnProperty.call(finalSettings, "face_refine_enabled")) {
+            setWidgetValue(finalNode, "face_refine_enabled", false);
+        }
+        if (!Object.prototype.hasOwnProperty.call(finalSettings, "face_refine_settings")) {
+            setWidgetValue(finalNode, "face_refine_settings", "{}");
+        }
         for (const name of FINAL_PROJECT_WIDGETS) {
             if (Object.prototype.hasOwnProperty.call(finalSettings, name)) {
                 setWidgetValue(finalNode, name, finalSettings[name]);
             }
         }
+        finalNode.__h3GlobalSettings?.refresh();
+        finalNode.__h3FaceRefine?.refresh();
+        finalNode.__h3RelaySettings?.refresh();
         finalNode.graph?.setDirtyCanvas(true, true);
     }
 
