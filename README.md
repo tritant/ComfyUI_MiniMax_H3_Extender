@@ -14,6 +14,27 @@ Apart from possible bug fixes or compatibility corrections, I do not currently p
 
 ---
 
+## 🆕 Version 3.2.0 — FaceRefine Integration
+
+FaceRefine is now fully integrated into MiniMax H3 Extender!
+
+- **Automatic face detection and tracking** across the entire video.
+- **Adaptive face restoration** using the connected MiniMax H3 model.
+- **One dedicated atlas per face**, with automatic spatial resolution and temporal duration to reduce unnecessary computation.
+- **Smart face selection:** the five largest eligible faces are prioritized, followed by faces ranked by restoration priority.
+- Up to **32 faces per shot** (10 by default).
+- Adjustable crop factor, detection confidence, denoise, sampling steps and more.
+- Optional **debug preview** with numbered face detection boxes.
+- Seamless integration with **RelayVSR**, project save/load and Video Editor.
+
+FaceRefine is available in the **Final Decode** node and runs before RelayVSR upscaling, without modifying the original latent caches or validated clips.
+
+Disabled by default, it has no impact on your existing generation workflow.
+
+Enjoy sharper and more detailed faces, even on distant characters!
+
+---
+
 ### 🚀 New in v3.1.0 — RelayVSR ×2 Upscaling
 
 MiniMax H3 Extender now includes **RelayVSR ×2**, directly integrated into Final Decode!
