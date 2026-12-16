@@ -14,6 +14,22 @@ Apart from possible bug fixes or compatibility corrections, I do not currently p
 
 ---
 
+## 🆕 Version 3.2.1 — Seamless Clip Transitions
+
+One of the most noticeable issues when extending MiniMax H3 videos has finally been addressed!
+
+A new **motion-aware seam correction system** significantly reduces visible flashes and color variations between consecutive clips, making transitions virtually imperceptible in our tests.
+
+### ✨ What's improved?
+
+- **Local brightness correction** — independently adjusts different areas of the image to eliminate localized flashes.
+- **Motion-aware stabilization** — follows moving subjects to preserve natural movement.
+- **Adaptive color correction** — stabilizes saturation, brightness and contrast across clip boundaries.
+- **Progressive correction** — smoothly distributes adjustments across the first 12 frames of each continuation.
+- **Automatic detection** — applies local correction only when a significant disturbance is detected.
+
+---
+
 ## 🆕 Version 3.2.0 — FaceRefine Integration
 
 FaceRefine is now fully integrated into MiniMax H3 Extender!
