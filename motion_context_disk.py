@@ -49,6 +49,7 @@ except Exception:  # static tests outside ComfyUI
     folder_paths = None
 
 from .face_refine_delivery import capture_final_decode
+from .seam_light import stabilize_seam
 
 from .motion_context_ram import (
     FPS,
@@ -63,7 +64,7 @@ from .motion_context_ram import (
     _streams_from_latent,
 )
 
-BUILD = "motion-context-disk-v3.2.0"
+BUILD = "motion-context-disk-v3.2.1"
 PREVIEW_AUDIO_MODE = "pcm_single_aac_gain_chain_v3_entry_ramp"
 CACHE_VERSION = 12
 PREVIEW_ROTATION_SLOTS = 3
@@ -1489,17 +1490,18 @@ def _correct_isolated_bright_first_frame(previous_raw, current_raw):
         contrast_gain = max(0.90, min(1.0, target_std / max(first_std, 1e-5)))
 
     def mean_saturation(frames):
-        # HSV-style S=(max(R,G,B)-min(R,G,B))/max(R,G,B), measured one
-        # frame at a time to avoid a full-clip float32 GPU allocation.
+        # Mean chroma magnitude (BT.601 Cb/Cr), measured one frame at a time to
+        # avoid a full-clip float32 GPU allocation. HSV saturation rises when a dark
+        # frame is darkened, which made this guard strip colour from dark scenes.
         total = 0.0
         count = int(frames.shape[0])
         for i in range(count):
             rgb_frame = frames[i, ..., :3].float()
-            maximum = rgb_frame.amax(dim=-1)
-            minimum = rgb_frame.amin(dim=-1)
-            sat = (maximum - minimum) / maximum.clamp_min(1e-4)
-            total += float(sat.mean().item())
-            del rgb_frame, maximum, minimum, sat
+            y = _luma_map(rgb_frame)
+            cb = (rgb_frame[..., 2] - y) * 0.564
+            cr = (rgb_frame[..., 0] - y) * 0.713
+            total += float(torch.sqrt(cb * cb + cr * cr).mean().item())
+            del rgb_frame, y, cb, cr
         return total / max(1, count)
 
     frame = current_raw[0]
@@ -1520,7 +1522,8 @@ def _correct_isolated_bright_first_frame(previous_raw, current_raw):
     candidate_sat = mean_saturation(candidate.unsqueeze(0))
     del candidate
     saturation_gain = 1.0
-    if candidate_sat > max(prev_sat, next_sat) + 0.008:
+    # +3 %: the former +0.008 on HSV saturation (~0.25), as a ratio on chroma magnitude.
+    if candidate_sat > max(prev_sat, next_sat) * 1.03:
         target_sat = (prev_sat + next_sat) * 0.5
         # A bounded scalar chroma adjustment preserves hue. Four tiny trials
         # on this *one* frame let us match the target after RGB clipping;
@@ -1676,6 +1679,92 @@ def _correct_current_segment(previous_raw, current_raw, chunk_frames=8):
             ).clamp(0.0, 1.0).to(tail.dtype)
             del tail, rgb, y, y_lift, strength, delta
 
+    return current_raw
+
+
+def _flatten_seam_transient(previous_raw, current_raw, span=12, settle=4):
+    """Remove a bright, contrasty, saturated transient that decays over the first frames.
+
+    H3 sampling can start a continuation brighter, more contrasted and
+    more saturated than the previous clip, then settle back over about ten
+    frames. The seam correction above stabilizes the first three frames only, so
+    the rest of that decay shows as a flash. After it ran, draw for each measure
+    (mean luma, luma contrast, saturation) a straight line from the previous
+    clip's end level to the continuation's settled level (frames ``span`` to
+    ``span + settle``), and bring every frame of that stretch that sits above a
+    line back onto it. Frames are only ever darkened (by at most 0.06 luma) and
+    flattened (contrast gain >= 0.85); their colour is brought onto the line either
+    way (chroma gain 0.75 to 1.25). Saturation is measured as the mean chroma
+    magnitude, which brightness changes leave alone. A continuation too short to
+    show its settled level is left as it is.
+    """
+    current_n = int(current_raw.shape[0])
+    if int(previous_raw.shape[0]) < 1 or current_n < span + settle:
+        return current_raw
+
+    def saturation(rgb):
+        # Mean chroma magnitude (BT.601 Cb/Cr). Unlike HSV saturation it does not
+        # change with brightness, and it scales exactly with a chroma gain.
+        y = _luma_map(rgb).unsqueeze(-1)
+        cb = (rgb[..., 2:3] - y) * 0.564
+        cr = (rgb[..., 0:1] - y) * 0.713
+        return float(torch.sqrt(cb * cb + cr * cr).mean().item())
+
+    def measures(frames):
+        values = []
+        for i in range(int(frames.shape[0])):
+            rgb = frames[i, ..., :3].float()
+            y = _luma_map(rgb)
+            values.append((float(y.mean().item()), float(y.std(unbiased=False).item()), saturation(rgb)))
+            del rgb, y
+        return [sum(v[j] for v in values) / len(values) for j in range(3)]
+
+    # Reference: where the previous clip is heading at the seam. Its last four frames
+    # give the level (centred 2.5 frames before the seam); a straight fit over its last
+    # eight frames gives the trend, so a scene that darkens or brightens is followed
+    # instead of lagging behind (bounded to +/-0.02 luma, +/-15 % for the others).
+    previous_n = int(previous_raw.shape[0])
+    ref = measures(previous_raw[-min(4, previous_n):])
+    if previous_n >= 8:
+        history = [measures(previous_raw[i:i + 1]) for i in range(previous_n - 8, previous_n)]
+        x = [i - 3.5 for i in range(8)]
+        for j in range(3):
+            slope = sum(xi * h[j] for xi, h in zip(x, history)) / sum(xi * xi for xi in x)
+            limit = 0.02 if j == 0 else 0.15 * abs(ref[j])
+            ref[j] += max(-limit, min(limit, slope * 2.5))
+    settled = measures(current_raw[span:span + settle])
+    changed = []
+    lowering = False
+    for k in range(span):
+        target_mean, target_std, target_sat = (r + (s - r) * (k / span) for r, s in zip(ref, settled))
+        frame = current_raw[k]
+        rgb = frame[..., :3].float()
+        y = _luma_map(rgb)
+        mean = float(y.mean().item())
+        std = float(y.std(unbiased=False).item())
+        # Start lowering above ~1/255 over the line (no single-frame dip on a near
+        # match); once started, keep following the line while frames sit above it.
+        excess = mean - target_mean
+        lowering = excess > 0.004 or (lowering and excess > 0.0)
+        offset = -min(excess, 0.060) if lowering else 0.0
+        gain = max(0.85, target_std / std) if std > target_std * 1.005 and std > 1e-5 else 1.0
+        new_y = ((y - mean) * gain + mean + offset).clamp(0.0, 1.0)
+        chroma = rgb - y.unsqueeze(-1)
+        candidate = (new_y.unsqueeze(-1) + chroma).clamp(0.0, 1.0)
+        chroma_gain = 1.0
+        candidate_sat = saturation(candidate)
+        if candidate_sat > target_sat * 1.005 or candidate_sat < target_sat * 0.995:
+            # Scalar chroma gain onto the line, either way (a continuation can also start
+            # washed out): keeps the hue, and the chroma magnitude follows it exactly.
+            chroma_gain = max(0.75, min(1.25, target_sat / max(candidate_sat, 1e-5)))
+            candidate = (new_y.unsqueeze(-1) + chroma * chroma_gain).clamp(0.0, 1.0)
+        if offset or gain != 1.0 or chroma_gain != 1.0:
+            frame[..., :3] = candidate.to(frame.dtype)
+            changed.append(f"{k}:{offset:+.4f}/x{gain:.3f}/s{chroma_gain:.3f}")
+        del frame, rgb, y, new_y, chroma, candidate
+    if changed:
+        _LOG.info("H3 Final Decode: seam transient flattened (prev=%s, settled=%s, frames %s)",
+                  "/".join("%.4f" % v for v in ref), "/".join("%.4f" % v for v in settled), " ".join(changed))
     return current_raw
 
 
@@ -3586,6 +3675,8 @@ def _render_one_final_video_segment(
     if progress is not None:
         progress.advance()
     current_video = _correct_current_segment(previous_raw, current_raw)
+    current_video = _flatten_seam_transient(previous_raw, current_video)
+    current_video = stabilize_seam(previous_raw, current_video)
     del decoded, previous_raw, current_raw
     return current_video, int(shift)
 
