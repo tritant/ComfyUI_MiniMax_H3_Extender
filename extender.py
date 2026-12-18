@@ -105,7 +105,7 @@ from .ref2va_independent import (
     run as _run_ref2va_independent,
 )
 
-BUILD = "minimax-h3-extender-v3.2.1"
+BUILD = "minimax-h3-extender-v3.2.2"
 _LOG = logging.getLogger(__name__)
 FPS = 24
 AUDIO_LATENT_FPS = 40
@@ -1997,15 +1997,17 @@ def _prepare_standalone_audio_refs(
     clip_duration_seconds: float,
     cache=None,
     full_audio_slots=None,
+    log_timeline=False,
 ):
     """Build per-clip standalone audio refs without reusing illegal long audio.
 
     Reusable refs start at 0 for every clip. A source is treated as a timeline
     only when it is longer than both the 5s split threshold and the current
-    H3-aligned clip duration; timeline refs advance by the cumulative duration
-    of preceding cards that selected the same logical Audio slot. Slots listed
-    in full_audio_slots are clip-local references: they always start at 0 and
-    keep the complete source up to H3's cumulative 15s reference-audio limit.
+    H3-aligned clip duration; timeline offsets are supplied by the clip plan
+    (which accounts for nominal Motion Context overlap when enabled). Slots
+    listed in full_audio_slots are clip-local references: they always start at
+    0 and keep the complete source up to H3's cumulative 15s audio-reference
+    limit. Short reusable references retain their existing behavior.
     """
     active = [
         (slot, audio)
@@ -2100,6 +2102,11 @@ def _prepare_standalone_audio_refs(
     for slot, sliced, start, duration, timeline_mode, source_waveform_id in prepared:
         waveform = sliced["waveform"]
         sr = int(sliced["sample_rate"])
+        if log_timeline and timeline_mode:
+            _LOG.info(
+                "H3 Audio Timeline: ref_audio_%d source %.3f–%.3fs",
+                slot, start, start + waveform.shape[-1] / float(sr),
+            )
         # Short reusable refs with equal clip durations can reuse their encoded
         # latent; long timeline refs naturally use a different start each card.
         key = (
@@ -2182,24 +2189,29 @@ def _select_standalone_audio_refs_for_prompt(prompt: str, ref_audios):
     return selected, selected_slots
 
 
-def _build_standalone_audio_clip_plan(clips, ref_audios):
+def _build_standalone_audio_clip_plan(clips, ref_audios, overlap_frames=0):
     """Precompute per-clip Audio selection and independent source offsets.
 
-    Each logical standalone Audio slot owns its own timeline cursor. A slot only
-    advances on clips that actually select/use that slot. This keeps rerenders
-    deterministic because validated/cached cards are included in the plan even
-    when they are skipped by the sampler.
+    Each logical standalone Audio slot owns an integer-frame timeline cursor.
+    A slot advances only on cards that select it. With Motion Context, each
+    subsequent window includes its nominal overlap, so the first retained
+    frame follows the previous window instead of skipping that audio.
+    Validated/cached cards remain in the plan even when sampling skips them.
+    Independent Ref2VA uses the default zero overlap.
     """
-    cursors = {slot: 0.0 for slot in range(1, MAX_STANDALONE_AUDIO_REFS + 1)}
+    end_frames = {slot: 0 for slot in range(1, MAX_STANDALONE_AUDIO_REFS + 1)}
+    overlap_frames = max(0, int(overlap_frames))
     plan = []
     for clip_cfg in clips:
         selected_ref_audios, selected_audio_slots = _select_standalone_audio_refs_for_prompt(
             clip_cfg.get("prompt", ""), ref_audios
         )
-        offsets = {slot: float(cursors[slot]) for slot in selected_audio_slots}
-        duration = _duration_to_frames(clip_cfg["duration"]) / float(FPS)
+        frame_count = _duration_to_frames(clip_cfg["duration"])
+        offsets = {}
         for slot in selected_audio_slots:
-            cursors[slot] += duration
+            start_frame = max(0, end_frames[slot] - overlap_frames)
+            offsets[slot] = start_frame / float(FPS)
+            end_frames[slot] = start_frame + frame_count
         plan.append((selected_ref_audios, selected_audio_slots, offsets))
     return plan
 
@@ -6570,12 +6582,14 @@ class MiniMaxH3Extender:
         active_ref_video_count = sum(video is not None for video in ref_videos)
         active_ref_video_audio_count = sum(audio is not None for audio in ref_video_audios)
         active_ref_audio_count = sum(audio is not None for audio in ref_audios)
-        # Long standalone audio (>15s) uses independent logical timelines.
-        # Precompute the complete plan so cached/validated cards still advance
-        # only the Audio slot(s) they actually use. Example: Clip 1 <Audio 1>,
-        # Clip 2 <Audio 2> starts both sources at 0; a later <Audio 1> resumes
-        # after the duration previously consumed from Audio 1.
-        standalone_audio_clip_plan = _build_standalone_audio_clip_plan(clips, ref_audios)
+        # Keep independent logical audio timelines, including cached/validated
+        # cards. This is the Motion Context ON path: each continuation includes
+        # a context prefix that is trimmed at assembly, so its timeline reference
+        # must include the same nominal overlap. The Motion Context OFF path
+        # uses the default zero overlap in ref2va_independent.py.
+        standalone_audio_clip_plan = _build_standalone_audio_clip_plan(
+            clips, ref_audios, overlap_frames=int(context_length),
+        )
         standalone_audio_cache = {}
         local_media_decode_cache = {}
 
@@ -6869,6 +6883,7 @@ class MiniMaxH3Extender:
                     frame_count / float(FPS),
                     cache=standalone_audio_cache,
                     full_audio_slots=local_audio_slots,
+                    log_timeline=True,
                 )
                 clip_ref_items.extend(audio_items)
                 clip_ref_blocks.extend(audio_blocks)
